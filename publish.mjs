@@ -23,7 +23,8 @@ assert(testAxial());
 function check(actual, expected) {
   assert(Math.abs(actual - expected) < 1e-7, 'Expected ' + expected + ', got ' + actual);
 }
-const axial = solve({type:'bar',E:200,segments:[{L:500,A:400},{L:500,A:200}],loads:[{node:3,P:20}]});
+// Elimination gives the exact textbook value; penalty differs by about 1/10^4.
+const axial = solve({type:'bar',method:'Elimination',E:200,segments:[{L:500,A:400},{L:500,A:200}],loads:[{node:3,P:20}]});
 check(axial.q[2], 0.375);
 check(axial.els[0].stress, 50);
 check(axial.els[1].stress, 100);
@@ -77,7 +78,7 @@ for (const method of ['Penalty','Elimination']) {
 }
 assert.throws(()=>solve({...bar,gap:null}),/gap/);
 assert.throws(()=>solve({...bar,loads:[{node:4,P:60}]}),/node/);
-assert.throws(()=>solve({...bar,count:1,segments:[{L:1,A:10,E:null}]}),/number/);
+assert.throws(()=>solve({...bar,count:1,segments:[{L:1,A:10,E:null}]}),/missing/);
 const span = solve(beam);
 check(Math.max(...span.plots[1].map(point => point[1])), 24);
 check(span.plots[2].find(([x]) => x === 2)[1], -50);
