@@ -1854,7 +1854,323 @@ function runTrussTests(){
  }
  return results
 }
-function runAllTests(){return [...runAxialTests(),...runBeamTests(),...runTrussTests()]}
+// FEMora Learn & Explore (engine side). It only edits the model and calls the
+// existing verified solvers again (runAxial, runBeam, runTruss). No solver maths here.
+const exploreClone=o=>typeof structuredClone==='function'?structuredClone(o):JSON.parse(JSON.stringify(o));
+const exploreSub=n=>String(n).replace(/\d/g,c=>'₀₁₂₃₄₅₆₇₈₉'[c]);
+const explorePath=(m,k)=>k.split('.').reduce((o,p)=>o?.[p],m);
+function exploreWrite(m,k,v){const p=k.split('.'),last=p.pop();p.reduce((o,x)=>o[x],m)[last]=v}
+// Every input value of the question, per module.
+function exploreFields(m){
+ const F=[],num=(key,label,o={})=>F.push({key,label,kind:'num',...o}),int=(key,label)=>F.push({key,label,kind:'int'}),
+  choice=(key,label,options)=>F.push({key,label,kind:'choice',options});
+ if(m.type==='bar'){
+   const many=m.segments.length>1;
+   m.segments.forEach((e,i)=>{const s=many?exploreSub(i+1):'';num('segments.'+i+'.L','L'+s);num('segments.'+i+'.'+('D'in e?'D':'A'),('D'in e?'d':'A')+s);num('segments.'+i+'.E','E'+s)});
+   m.loads.forEach((l,i)=>{
+     const s=m.loads.length>1?exploreSub(i+1):'';
+     num('loads.'+i+'.P','P'+s,{load:true,signed:true});
+     if('x'in l)num('loads.'+i+'.x','x of P'+s);else if(!l.midpoint)int('loads.'+i+'.node','node of P'+s);
+     choice('dir.'+i,'direction of P'+s,['Right (+)','Left (−)'])
+   });
+   if(m.left==='Gap'||m.right==='Gap')num('gap','gap');
+   for(const side of ['left','right']){if(m[side]==='Prescribed')num(side+'A',side+' end displacement');choice(side,side+' support',['Fixed','None','Gap','Prescribed'])}
+ }
+ if(m.type==='beam'){
+   const many=m.spans.length>1;
+   m.spans.forEach((_,i)=>num('spans.'+i+'.L','L'+(many?exploreSub(i+1):'')));
+   if(m.section==='EI')num('EI','EI');else{num('E','E');if(m.section==='bh'){num('b','b');num('h','h')}else num('I','I')}
+   m.udls.forEach((u,i)=>{const s=m.udls.length>1?exploreSub(i+1):'';num('udls.'+i+'.w','w'+s,{load:true});if('from'in u){num('udls.'+i+'.from','start of w'+s);num('udls.'+i+'.to','end of w'+s)}});
+   m.points.forEach((p,i)=>{const s=m.points.length>1?exploreSub(i+1):'';num('points.'+i+'.P','P'+s,{load:true});if('x'in p)num('points.'+i+'.x','x of P'+s);choice('pdir.'+i,'direction of P'+s,['Down','Up'])});
+   m.moments.forEach((p,i)=>{const s=m.moments.length>1?exploreSub(i+1):'';num('moments.'+i+'.M','M'+s,{load:true});if('x'in p)num('moments.'+i+'.x','x of M'+s);choice('mdir.'+i,'direction of M'+s,['Clockwise','Anticlockwise'])});
+   m.supports.forEach((_,j)=>choice('support.'+j,'support at node '+(j+1),['Fixed','Pin','Roller','None']))
+ }
+ if(m.type==='truss'){
+   m.nodes.forEach((_,i)=>{num('nodes.'+i+'.x','x'+exploreSub(i+1));num('nodes.'+i+'.y','y'+exploreSub(i+1))});
+   m.members.forEach((_,i)=>num('members.'+i+'.A','A'+exploreSub(i+1)));
+   num('E','E');
+   m.loads.forEach((l,i)=>{
+     const s=m.loads.length>1?exploreSub(i+1):'';
+     num('loads.'+i+'.P','P'+s,{load:true});int('loads.'+i+'.node','node of P'+s);choice('ldir.'+i,'direction of P'+s,trussLoadDirs);
+     if(l.dir==='Angle')num('loads.'+i+'.angle','θ of P'+s+' (°)')
+   });
+   m.supports.forEach((_,j)=>choice('sup.'+j,'support at node '+(j+1),trussSupportTypes))
+ }
+ return F
+}
+// Units of a value: current unit, choices, and the value in the solver's base units.
+function exploreUnit(m,k){
+ if(m.type==='bar'){const cv=convertInputs(m);return cv.choices(k).length?cv.unit(k):''}
+ if(m.type==='beam')return beamField(k)?m.units[k]||'':'';
+ return trussField(k)?m.units[k]||'':''
+}
+function exploreUnitChoices(m,k){
+ if(m.type==='bar')return convertInputs(m).choices(k);
+ if(m.type==='beam')return beamField(k)?beamChoices(k):[];
+ return trussField(k)?trussChoices(k):[]
+}
+function exploreRaw(m,k){
+ if(m.type==='bar'&&/^segments\.\d+\.E$/.test(k)){const v=explorePath(m,k);return v===undefined?m.E:v}
+ return explorePath(m,k)
+}
+// The value as shown (number in the current unit). Load P in the axial tab is shown without its sign.
+function exploreGet(m,k){
+ const [a,b]=k.split('.');
+ if(m.type==='bar'){
+   if(a==='dir')return m.loads[+b].P<0?'Left (−)':'Right (+)';
+   if(a==='left'||a==='right')return m[a];
+   const v=exploreRaw(m,k);if(v==null)return null;
+   if(k.endsWith('.node'))return v;
+   const shown=convertInputs(m).convert(k,v,true);
+   return k.startsWith('loads.')&&k.endsWith('.P')?Math.abs(shown):shown
+ }
+ if(m.type==='beam'){
+   if(a==='support')return m.supports[+b];
+   if(a==='pdir')return m.points[+b].up?'Up':'Down';
+   if(a==='mdir')return m.moments[+b].cw?'Clockwise':'Anticlockwise'
+ }
+ if(m.type==='truss'){
+   if(a==='sup')return m.supports[+b];
+   if(a==='ldir')return m.loads[+b].dir
+ }
+ return explorePath(m,k)
+}
+// The value in the solver's units, for comparing versions whatever unit is shown.
+function exploreBase(m,k){
+ const v=exploreGet(m,k);
+ if(typeof v!=='number')return v;
+ if(m.type==='bar')return exploreRaw(m,k);
+ if(m.type==='beam')return beamField(k)?beamToBase(k,v,m.units[k]):v;
+ return trussField(k)?trussToBase(k,v,m.units[k]):v
+}
+function exploreSet(m,k,v){
+ const [a,b]=k.split('.');
+ if(m.type==='bar'){
+   if(a==='dir'){const l=m.loads[+b];if(l.P!=null)l.P=(String(v).startsWith('Left')?-1:1)*Math.abs(l.P);return}
+   if(a==='left'||a==='right'){m[a]=v;if(v==='Gap'){const o=a==='left'?'right':'left';if(m[o]==='Gap'||m[o]==='None')m[o]='Fixed';m.gap??=null}if(v==='Prescribed')m[a+'A']??=0;return}
+   if(v==null){exploreWrite(m,k,null);return}
+   if(k.endsWith('.node')){exploreWrite(m,k,Math.round(v));return}
+   let c=convertInputs(m).convert(k,Math.abs(v));
+   if(k.startsWith('loads.')&&k.endsWith('.P')){const old=m.loads[+b].P;c*=(old<0?-1:1)*(v<0?-1:1)}
+   else if(v<0)c=-c;
+   if(/^segments\.\d+\.E$/.test(k))delete m.segments[+b].assumed;
+   if(m.literal)delete m.literal[k];
+   exploreWrite(m,k,c);return
+ }
+ if(m.type==='beam'){
+   if(a==='support'){m.supports[+b]=v;return}
+   if(a==='pdir'){m.points[+b].up=v==='Up';return}
+   if(a==='mdir'){const p=m.moments[+b];p.cw=v==='Clockwise';delete p.dirAssumed;return}
+   if(k==='E')m.assumedE=false
+ }
+ if(m.type==='truss'){
+   if(a==='sup'){m.supports[+b]=v;return}
+   if(a==='ldir'){const l=m.loads[+b];l.dir=v;delete l.dirAssumed;if(v==='Angle'&&!('angle'in l))l.angle=0;return}
+   if(k==='E')m.assumedE=false;
+   if(k.endsWith('.node'))v=v==null?null:Math.round(v)
+ }
+ if(m.fmt)delete m.fmt[k];
+ exploreWrite(m,k,v)
+}
+// A new unit keeps the physical value (axial values are stored in base units already).
+function exploreSetUnit(m,k,u){
+ if(m.type==='bar'){m.units??={};m.units[k]=u;return}
+ const old=m.units[k],v=explorePath(m,k),to=m.type==='beam'?beamToBase:trussToBase,from=m.type==='beam'?beamFromBase:trussFromBase;
+ if(old&&u&&v!=null&&old!==u)exploreWrite(m,k,+from(k,to(k,v,old),u).toPrecision(12));
+ m.units[k]=u;if(m.fmt)delete m.fmt[k]
+}
+function exploreSolve(m){
+ if(m.type==='bar')return runAxial(m);
+ if(m.type==='beam')return runBeam(m);
+ return runTruss(m)
+}
+// Key answers, in fixed units, for the before → after table.
+function exploreAnswers(m,r){
+ const A=[],sub=exploreSub;
+ if(m.type==='bar'){
+   const n=r.q.length;
+   r.q.forEach((v,i)=>A.push({id:'u'+(i+1),label:'u'+sub(i+1),value:v,unit:'mm',kind:'defl'}));
+   r.stress.forEach((v,i)=>A.push({id:'s'+(i+1),label:'σ'+sub(i+1),value:v,unit:'MPa',kind:'stress'}));
+   A.push({id:'maxS',label:'max |σ|',value:r.maxStress,unit:'MPa',kind:'stress'});
+   for(const i of [0,n-1])A.push({id:'R'+(i+1),label:'R'+sub(i+1),value:r.reactions[i]/1000,unit:'kN',kind:'force'});
+   if(r.gap)A.push({id:'gap',label:'gap',text:r.closed?'closed':'open',kind:'status'})
+ }
+ if(m.type==='beam'){
+   const n=r.Q.length/2;
+   for(let j=0;j<n;j++)A.push({id:'v'+(j+1),label:'v'+sub(j+1),value:r.Q[2*j]*1000,unit:'mm',kind:'defl'});
+   for(let j=0;j<n;j++)A.push({id:'th'+(j+1),label:'θ'+sub(j+1),value:r.Q[2*j+1],unit:'rad',kind:'slope'});
+   A.push({id:'maxDefl',label:'max |deflection|',value:Math.abs(r.maxDefl.value)*1000,unit:'mm',kind:'defl'});
+   A.push({id:'maxM',label:'max |BM|',value:Math.abs(r.maxM.value),unit:'kN·m',kind:'moment'});
+   A.push({id:'maxV',label:'max |SF|',value:Math.abs(r.maxV.value),unit:'kN',kind:'force'});
+   for(const i of r.known)A.push(i%2?{id:'M'+(i/2+.5),label:'M'+sub((i+1)/2),value:r.reactions[i],unit:'kN·m',kind:'moment'}:{id:'R'+(i/2+1),label:'R'+sub(i/2+1),value:r.reactions[i],unit:'kN',kind:'force'})
+ }
+ if(m.type==='truss'){
+   r.Q.forEach((v,i)=>A.push({id:'q'+(i+1),label:'q'+sub(i+1),value:v,unit:'mm',kind:'defl'}));
+   A.push({id:'maxQ',label:'max |displacement|',value:Math.max(...r.Q.map((_,i)=>i%2?0:Math.hypot(r.Q[i],r.Q[i+1]))),unit:'mm',kind:'defl'});
+   r.members.forEach(mb=>A.push({id:'F'+mb.e,label:'F'+sub(mb.e),value:mb.force/1000,unit:'kN',kind:'force'}));
+   r.members.forEach(mb=>A.push({id:'s'+mb.e,label:'σ'+sub(mb.e),value:mb.stress,unit:'MPa',kind:'stress'}));
+   A.push({id:'maxS',label:'max |σ|',value:Math.max(...r.members.map(mb=>Math.abs(mb.stress))),unit:'MPa',kind:'stress'});
+   r.members.forEach(mb=>A.push({id:'TC'+mb.e,label:'member '+mb.e,text:mb.label,kind:'status'}));
+   for(const i of r.known)A.push({id:'R'+(i+1),label:'R'+sub(i+1),value:r.reactions[i]/1000,unit:'kN',kind:'force'})
+ }
+ return A
+}
+// Round-off zero: smaller than a millionth of the largest answer of the same kind.
+function exploreTiny(list,kind){return 1e-9*Math.max(1e-12,...list.filter(a=>a.kind===kind&&'value'in a).map(a=>Math.abs(a.value)))}
+function exploreCompare(before,after){
+ const ids=[...new Set([...after.map(a=>a.id),...before.map(a=>a.id)])],rows=[];
+ for(const id of ids){
+   const a=before.find(x=>x.id===id),b=after.find(x=>x.id===id),x=b||a;
+   const row={id,label:x.label,unit:x.unit||'',kind:x.kind,a:a?('text'in a?a.text:a.value):null,b:b?('text'in b?b.text:b.value):null};
+   if(x.kind==='status'||!a||!b){row.pct=null;row.dir=row.a===row.b?'same':'changed';rows.push(row);continue}
+   const tiny=Math.max(exploreTiny(before,x.kind),exploreTiny(after,x.kind)),A=Math.abs(a.value)<tiny?0:a.value,B=Math.abs(b.value)<tiny?0:b.value;
+   row.a=A;row.b=B;
+   row.pct=A===0?(B===0?0:null):(Math.sign(A)===Math.sign(B)?(Math.abs(B)-Math.abs(A)):(B-A))/Math.abs(A)*100;
+   const grow=Math.abs(B)-Math.abs(A),eps=1e-9*Math.max(Math.abs(A),Math.abs(B),1e-300);
+   row.dir=Math.abs(grow)<=eps&&Math.abs(B-A)<=eps?'same':grow>0?'up':grow<0?'down':'changed';
+   row.cls=(x.kind==='stress'||x.kind==='defl')&&row.dir==='up'?'worse':(x.kind==='stress'||x.kind==='defl')&&row.dir==='down'?'better':'';
+   rows.push(row)
+ }
+ return rows
+}
+const exploreFmt=v=>{if(v==null)return '—';if(typeof v!=='number')return v;if(v===0)return '0';const a=Math.abs(v);return a>=1e6||a<1e-4?v.toExponential(4):String(+v.toPrecision(6))};
+function explorePct(p){const a=Math.abs(p);return (a<1?a.toFixed(1):String(Math.round(a)))+'%'}
+function exploreRatioWords(name,ratio){
+ if(Math.abs(ratio-2)<1e-3)return name+' doubled';
+ if(Math.abs(ratio-0.5)<1e-3)return name+' halved';
+ if(Math.abs(ratio-3)<1e-3)return name+' tripled';
+ if(Math.abs(ratio-1)<1e-9)return name+' stayed the same';
+ if(ratio<0)return name+' changed sign';
+ return name+(ratio>1?' increased by ':' decreased by ')+explorePct((ratio-1)*100)
+}
+// One line in simple words, built only from the before and after numbers.
+function exploreSentence(m0,m,before,after){
+ const fields=exploreFields(m),inputs=[],ratios=[];
+ let onlyLoads=true;
+ if(JSON.stringify(exploreFields(m0).map(f=>f.key))!==JSON.stringify(fields.map(f=>f.key)))inputs.push('the model layout changed');
+ for(const f of fields){
+   const a=exploreBase(m0,f.key),b=exploreBase(m,f.key);
+   if(a===b||a==null&&b==null)continue;
+   if(f.kind!=='num'||typeof a!=='number'||typeof b!=='number'){
+     inputs.push(f.label+' changed from '+(typeof a==='number'?exploreFmt(exploreGet(m0,f.key)):a??'?')+' to '+(typeof b==='number'?exploreFmt(exploreGet(m,f.key)):b??'?'));onlyLoads=false;continue
+   }
+   if(Math.abs(b-a)<=1e-12*Math.max(Math.abs(a),Math.abs(b)))continue;
+   const u=exploreUnit(m,f.key),shown=' ('+exploreFmt(exploreGet(m0,f.key))+(exploreUnit(m0,f.key)?' '+exploreUnit(m0,f.key):'')+' → '+exploreFmt(exploreGet(m,f.key))+(u?' '+u:'')+')';
+   if(a===0){inputs.push(f.label+' changed to '+exploreFmt(exploreGet(m,f.key))+(u?' '+u:''));onlyLoads=false;continue}
+   inputs.push(exploreRatioWords(f.label,b/a)+shown);
+   if(f.load)ratios.push(b/a);else onlyLoads=false
+ }
+ if(!inputs.length)return 'No input has changed from the original question.';
+ const rows=exploreCompare(before,after),effects=[];
+ const numeric=rows.filter(r=>r.kind!=='status'&&typeof r.a==='number'&&typeof r.b==='number'&&r.a!==0);
+ const flips=rows.filter(r=>r.kind==='status'&&r.a!=null&&r.b!=null&&r.a!==r.b);
+ const zeroed=rows.filter(r=>r.kind!=='status'&&typeof r.a==='number'&&r.a!==0&&r.b===0);
+ const ratioOf=r=>r.b/r.a,same=(list,v)=>list.length&&list.every(r=>Math.abs(ratioOf(r)-v)<=1e-6*Math.max(1,Math.abs(v)));
+ const first=numeric[0]?ratioOf(numeric[0]):null;
+ if(first!=null&&Math.abs(first-1)>1e-9&&same(numeric,first)&&!flips.length&&!zeroed.length){
+   const linear=onlyLoads&&ratios.length&&ratios.every(v=>Math.abs(v-first)<=1e-6*Math.abs(first));
+   const words=[...new Set(numeric.map(r=>({stress:'stresses',defl:'displacements',force:'forces and reactions',moment:'moments',slope:'slopes'})[r.kind]))];
+   effects.push(exploreRatioWords('all '+(words.length>2?'answers ('+words.join(', ')+')':words.join(' and ')),first)+(linear?' (linear behaviour)':''))
+ }else{
+   for(const r of flips){
+     if(r.id==='gap')effects.push(r.b==='open'?'the gap no longer closes':'the gap now closes');
+     else effects.push(r.label.replace(/^m/,'M')+' changed from '+r.a+' to '+r.b)
+   }
+   for(const r of zeroed)effects.push(r.label+' became 0');
+   const moved=numeric.filter(r=>r.b!==0&&Math.abs(r.pct)>=0.5&&!r.id.startsWith('max')).sort((x,y)=>Math.abs(y.pct)-Math.abs(x.pct)).slice(0,3);
+   for(const r of moved)effects.push(exploreRatioWords(r.label,ratioOf(r)));
+   if(!effects.length)effects.push('the answers changed by less than 0.5%')
+ }
+ return inputs.join(' and ')+' → '+effects.join(', ')
+}
+// Target mode: find the input value that gives a wanted answer.
+// Scan 0.01× to 100× of the current value, then bisect (at most 60 iterations, 0.01 % tolerance).
+function exploreTarget(m,answerId,target,key){
+ const x0=exploreGet(m,key);
+ if(typeof x0!=='number'||!(x0!==0))return {ok:false,message:'Target mode needs a nonzero starting value for this input.'};
+ let solves=0;
+ const at=s=>{
+   const c=exploreClone(m);exploreSet(c,key,x0*s);
+   try{solves++;const a=exploreAnswers(c,exploreSolve(c)).find(x=>x.id===answerId);return a&&'value'in a?a.value-target:NaN}catch{return NaN}
+ };
+ const tol=Math.max(Math.abs(target)*1e-4,1e-12),grid=[];
+ for(let i=0;i<=40;i++){const s=10**(-2+4*i/40);grid.push([s,at(s)])}
+ let lo=null,hi=null;
+ for(let i=0;i<grid.length;i++){
+   const [s,f]=grid[i];
+   if(Math.abs(f)<=tol)return {ok:true,value:x0*s,iterations:0,solves};
+   const p=grid[i-1];
+   if(p&&Number.isFinite(p[1])&&Number.isFinite(f)&&p[1]*f<0){lo=p;hi=[s,f];break}
+ }
+ if(!lo)return {ok:false,message:'Target not reachable by changing this value',solves};
+ for(let it=1;it<=60;it++){
+   const s=Math.sqrt(lo[0]*hi[0]),f=at(s);
+   if(!Number.isFinite(f))return {ok:false,message:'Target not reachable by changing this value',solves};
+   if(Math.abs(f)<=tol)return {ok:true,value:x0*s,iterations:it,solves};
+   if(f*lo[1]<0)hi=[s,f];else lo=[s,f]
+ }
+ return {ok:false,message:'Target not reachable by changing this value (no convergence in 60 iterations)',solves}
+}
+const exploreTargetUnits={defl:{mm:1,m:1000},stress:{MPa:1,GPa:1000},force:{kN:1,N:1e-3},moment:{'kN·m':1,'N·mm':1e-6},slope:{rad:1,degree:Math.PI/180}};
+
+// Explore tests. Expected values come from calling the solvers directly.
+function runExploreTests(){
+ const results=[],add=(test,name,pass,actual,expected)=>results.push({test,name,pass:!!pass,actual,expected});
+ const rel=(a,b,tol=1e-9)=>Number.isFinite(a)&&Math.abs(a-b)<=tol*Math.max(Math.abs(b),1e-12)+1e-12;
+ const run=(name,fn)=>{try{fn(name)}catch(e){add(name,'Runs without error',false,e.message,'no error')}};
+ run('Explore · Axial P 60 → 90 kN',T=>{
+   const m=parseAxialQuestion(barExamples[0][1]);exploreSet(m,'loads.0.P',90);
+   add(T,'P shown as',exploreGet(m,'loads.0.P')+' '+exploreUnit(m,'loads.0.P')==='90 kN',exploreGet(m,'loads.0.P')+' '+exploreUnit(m,'loads.0.P'),'90 kN');
+   const r=exploreSolve(m),f=solveAxialPenalty([{L:150,A:250,E:200},{L:150,A:250,E:200}],[{node:2,P:90}],[{node:1,a:0}],{node:3,value:0.12});
+   add(T,'Gap stays closed',r.closed===true&&f.closed===true,r.closed,true);
+   r.q.forEach((v,i)=>add(T,'u'+(i+1)+' = fresh solveAxialPenalty (mm)',rel(v,f.q[i]),v,f.q[i]));
+   r.stress.forEach((v,i)=>add(T,'σ'+(i+1)+' = fresh solveAxialPenalty (MPa)',rel(v,f.stress[i]),v,f.stress[i]));
+   [0,2].forEach(i=>add(T,'R'+(i+1)+' = fresh solveAxialPenalty (N)',rel(r.reactions[i],f.reactions[i]),r.reactions[i],f.reactions[i]))
+ });
+ run('Explore · Axial gap 0.12 → 0.2 mm',T=>{
+   const m0=parseAxialQuestion(barExamples[0][1]),m=exploreClone(m0);exploreSet(m,'gap',0.2);
+   const r0=exploreSolve(m0),r=exploreSolve(m);
+   add(T,'Gap open',r.closed===false,r.closed,false);
+   add(T,'R3 = 0 (N)',Math.abs(r.reactions[2])<1e-6,r.reactions[2],0);
+   const line=exploreSentence(m0,m,exploreAnswers(m0,r0),exploreAnswers(m,r));
+   add(T,'What-changed sentence',/^gap increased by 67% \(0\.12 mm → 0\.2 mm\) → the gap no longer closes, .*R₃ became 0/.test(line),line,'gap increased by 67% (0.12 mm → 0.2 mm) → the gap no longer closes, … R₃ became 0 …')
+ });
+ run('Explore · Beam w1 12 → 24 kN/m',T=>{
+   const m=parseBeamQuestion(beamExamples[0][1]);exploreSet(m,'udls.0.w',24);
+   const s=beamSummary(m);add(T,'Text shows 24 kN/m on span 1',s.includes('UDL 24 kN/m on span 1'),s,'… UDL 24 kN/m on span 1 …');
+   const r=exploreSolve(m),E=2e8,I=4e-6,f=solveBeam([0,4,8],[{E,I,w:-24},{E,I,w:-24}],[],[{node:1,type:'fixed'},{node:2,type:'roller'},{node:3,type:'roller'}]);
+   r.Q.forEach((v,i)=>add(T,'Q'+(i+1)+' = fresh solveBeam',rel(v,f.Q[i]),v,f.Q[i]));
+   for(const i of f.known)add(T,'R at DOF '+(i+1)+' = fresh solveBeam',rel(r.reactions[i],f.reactions[i]),r.reactions[i],f.reactions[i])
+ });
+ run('Explore · Truss load 150 → 300 kN',T=>{
+   const m0=parseTrussQuestion(trussExamples[0][1]),m=exploreClone(m0);exploreSet(m,'loads.0.P',300);
+   const r0=exploreSolve(m0),r=exploreSolve(m);
+   r.members.forEach((mb,i)=>add(T,'F'+mb.e+' exactly doubles (kN)',rel(mb.force,2*r0.members[i].force,1e-12),mb.force/1e3,2*r0.members[i].force/1e3));
+   add(T,'T/C labels unchanged',r.members.map(x=>x.label).join()===r0.members.map(x=>x.label).join(),r.members.map(x=>x.label).join(', '),r0.members.map(x=>x.label).join(', '));
+   const line=exploreSentence(m0,m,exploreAnswers(m0,r0),exploreAnswers(m,r));
+   add(T,'What-changed sentence',/^P doubled \(150 kN → 300 kN\) → all .* doubled \(linear behaviour\)$/.test(line),line,'P doubled (150 kN → 300 kN) → all … doubled (linear behaviour)')
+ });
+ run('Explore · Target σ1 = 150 MPa by changing P (axial gap problem)',T=>{
+   const m=parseAxialQuestion(barExamples[0][1]),t=exploreTarget(m,'s1',150,'loads.0.P');
+   add(T,'Target found',t.ok,t.ok?'P = '+t.value+' kN after '+t.iterations+' iterations':t.message,'found');
+   add(T,'At most 60 bisection iterations',t.ok&&t.iterations<=60,t.iterations,'≤ 60');
+   exploreSet(m,'loads.0.P',t.value);const s1=exploreSolve(m).stress[0];
+   add(T,'Solve reproduces σ1 = 150 MPa within 0.01%',Math.abs(s1-150)<=150e-4,s1,150);
+   const no=exploreTarget(parseAxialQuestion(barExamples[0][1]),'s1',1e9,'loads.0.P');
+   add(T,'Unreachable target is reported',!no.ok&&no.message.startsWith('Target not reachable by changing this value'),no.message,'Target not reachable by changing this value')
+ });
+ run('Explore · Reset all restores the original answers',T=>{
+   for(const [name,m0] of [['axial',parseAxialQuestion(barExamples[0][1])],['beam',parseBeamQuestion(beamExamples[0][1])],['truss',parseTrussQuestion(trussExamples[0][1])]]){
+     const before=JSON.stringify(exploreAnswers(m0,exploreSolve(m0))),m=exploreClone(m0);
+     for(const f of exploreFields(m).filter(f=>f.kind==='num').slice(0,3))exploreSet(m,f.key,exploreGet(m,f.key)*1.7);
+     const changed=JSON.stringify(exploreAnswers(m,exploreSolve(m)));
+     const reset=exploreClone(m0),after=JSON.stringify(exploreAnswers(reset,exploreSolve(reset)));
+     add(T,name+': answers change, then reset gives exactly the original',changed!==before&&after===before,after===before?'identical':'different','identical')
+   }
+ });
+ return results
+}
+function runAllTests(){return [...runAxialTests(),...runBeamTests(),...runTrussTests(),...runExploreTests()]}
 </script>
 <script>
 'use strict';
@@ -2590,7 +2906,7 @@ function barAnimation({X,q,els,closed,targets,fixed,gap:stop,minU:lo,maxU:hi},re
      original+='<rect x="'+base[i]+'" y="'+(98-h/2)+'" width="'+(base[j]-base[i])+'" height="'+(h+8)+'" stroke="#435570" stroke-dasharray="6 5" stroke-width="2" fill="none"/>'
    }
    const wall=base[last]+(leftStop?0:gap*amp);
-   body+=original;if(leftStop||fixed.includes(0))body+=steelWall(base[0]-(leftStop?gap*amp:0),102,1,'motionSteel',112);
+   body+=original;body+=exploreGhostBar(base,amp,u.length);if(leftStop||fixed.includes(0))body+=steelWall(base[0]-(leftStop?gap*amp:0),102,1,'motionSteel',112);
    if(stop&&!leftStop||fixed.includes(last))body+=steelWall(wall,102,-1,'motionSteel',112);
    pos.forEach((x,i)=>body+=circle(x,102,4,'white',graphite));
    const status=stop?(closed?(f===1?'Gap closed':'Closing gap'):'Gap open'):fixed.length===2?'Both ends supported':fixed.includes(last)?'Free left end':'Free right end';
@@ -2756,7 +3072,7 @@ $('start').onclick=()=>{if(dirty){if(!extract())return}started=true;update(false
 $('all').onclick=()=>{document.querySelectorAll('.fade').forEach(el=>el.classList.remove('fade'));$('all').disabled=true};
 const axialVerified=testAxial();
 $('runTests').onclick=()=>{
- const results=runAllTests(),failed=results.filter(r=>!r.pass).length;
+ const results=[...runAllTests(),...(typeof runExploreUITests==='function'?runExploreUITests():[])],failed=results.filter(r=>!r.pass).length;
  const show=v=>typeof v==='number'?String(+v.toPrecision(10)):String(v);
  const esc=s=>show(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'})[c]);
  let group='',rows='';
@@ -3223,7 +3539,7 @@ function beamAnimation(r){
  let start=0;
  function paint(f){
    const amp=f*58*slider.value/50/maxV;
-   let s=line(x0,y0,x0+len,y0,'#b9c5d4',2,'stroke-dasharray="6 6"');
+   let s=line(x0,y0,x0+len,y0,'#b9c5d4',2,'stroke-dasharray="6 6"')+exploreGhostBeam(sx,y0,58*slider.value/50/maxV,total);
    for(let i=1;i<x.length;i++){
      const k=Math.abs(v[i])/maxV,c='rgb('+[23+178*k,95-46*k,233-184*k].map(Math.round).join(',')+')';
      s+=line(sx(x[i-1]),y0-v[i-1]*amp,sx(x[i]),y0-v[i]*amp,c,7,'stroke-linecap="round"')
@@ -3661,6 +3977,7 @@ function trussAnimation(r){
    const P=pts.map(p=>[map.X(p.x),map.Y(p.y)]),D=pts.map((p,j)=>[map.X(p.x+amp*r.Q[2*j]),map.Y(p.y+amp*r.Q[2*j+1])]);
    let s='';
    r.members.forEach(m=>s+=line(...P[m.n1-1],...P[m.n2-1],'#6b7b90',2,'stroke-dasharray="8 6"'));
+   s+=exploreGhostTruss(pts,map,0.12*Math.min(W,H)/map.sc/maxU*slider.value/50,r.Q.length);
    r.members.forEach(m=>{const c=m.label==='Tension'?tensionBlue:m.label==='Compression'?compressionRed:zeroGrey;s+=line(...D[m.n1-1],...D[m.n2-1],c,6,'stroke-linecap="round"')});
    D.forEach(([x,y],i)=>s+=circle(x,y,5,'white',graphite)+txt(x-15,y-17,i+1,13,graphite));
    P.forEach(([x,y],i)=>{const v=d.supports[i];if(v&&v!=='Free')s+='<path d="M'+x+' '+(y+7)+'l-10 17h20z" fill="#e1e8f2" stroke="#556" stroke-width="1.5"/>'});
@@ -3677,5 +3994,293 @@ document.addEventListener('change',e=>{
  trussOut[k]=e.target.value;closePop();
  if(cachedTruss)showTruss(cachedTruss,true,true)
 });
+</script>
+<script id="exploreUI">
+'use strict';
+// Learn & Explore panel for all three tabs. It edits the same model d (one source of truth)
+// through exploreSet(), then reruns the page's normal update(), which calls the verified solvers.
+const explore={base:{},saved:{bar:[],beam:[],truss:[]},fresh:false,lastGood:null,timer:0,stale:false};
+let exploreGhost=null; // read by the deformed-shape animations
+document.head.insertAdjacentHTML('beforeend','<style>'+
+ '#explore .xGrid{display:grid;grid-template-columns:minmax(320px,1fr) minmax(320px,1.15fr);gap:18px;padding:12px 16px}'+
+ '@media(max-width:980px){#explore .xGrid{grid-template-columns:1fr}}'+
+ '#explore .xRow{display:grid;grid-template-columns:minmax(92px,1.1fr) 92px 82px minmax(80px,1.4fr) 30px;gap:6px;align-items:center;padding:4px 0;border-bottom:1px solid #eef2f7}'+
+ '#explore .xRow input[type=number],#explore .xRow select{width:100%;min-width:0}#explore .xRow.choice{grid-template-columns:minmax(92px,1.1fr) minmax(120px,2fr) 30px}'+
+ '#explore .xLeft{max-height:560px;overflow:auto;padding-right:6px}#explore .xMini{border:1px solid #dbe3ee;border-radius:8px;background:#fff;padding:4px}#explore .xMini svg{width:100%;height:auto;min-width:0!important}'+
+ '#explore table{border-collapse:collapse;width:100%;font-size:13px}#explore th,#explore td{padding:3px 6px;border-bottom:1px solid #eef2f7;text-align:right}#explore th:first-child,#explore td:first-child{text-align:left}'+
+ '#explore td.worse{color:#c93131;font-weight:600}#explore td.better{color:#138a4f;font-weight:600}#explore .xScroll{max-height:330px;overflow:auto}'+
+ '#explore .xTarget{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 16px}#explore .xTarget input[type=number]{width:110px}'+
+ '#explore .xSentence{margin:10px 0;font-weight:600}#explore .xSentence.bad{color:#b21f26}.xflash{animation:xflash 2s ease-out}'+
+ '@keyframes xflash{0%,65%{background:#ffe95c;box-shadow:0 0 0 3px #ffe95c}100%{background:inherit;box-shadow:none}}'+
+ '.xstale{opacity:.45;filter:grayscale(1);pointer-events:none}#explore .xNote{color:#5f6e82;font-size:12px}'+
+ '</style>');
+$('results').insertAdjacentHTML('afterend','<section id="explore" hidden></section>');
+
+const exploreSig=m=>JSON.stringify(exploreFields(m).map(f=>[f.key,exploreBase(m,f.key)]));
+const exploreUnitSig=()=>JSON.stringify(t==='bar'?[axialUnits,individualUnits,convertInputs(d).unit('total')]:t==='beam'?beamOut:trussOut);
+function exploreFromBase(m,k,v){
+ if(typeof v!=='number')return v;
+ if(m.type==='bar'){const s=convertInputs(m).convert(k,v,true);return k.startsWith('loads.')&&k.endsWith('.P')?Math.abs(s):s}
+ if(m.type==='beam')return beamField(k)?beamFromBase(k,v,m.units[k]):v;
+ return trussField(k)?trussFromBase(k,v,m.units[k]):v
+}
+const xNum=v=>v==null||!Number.isFinite(v)?'':String(+v.toPrecision(10));
+const xEsc=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');
+
+// Wrap the page's show/fail/resetSolution so the panel follows every solve.
+const exploreBaseShow=show,exploreBaseFail=fail,exploreBaseReset=resetSolution;
+show=function(r,instant){
+ const b=explore.base[t];
+ exploreGhost=b&&!explore.fresh&&exploreSig(d)!==b.sig?{tab:t,r:b.r}:null;
+ exploreBaseShow(r,instant);
+ exploreAfterShow(r)
+};
+fail=function(msg){
+ if(started&&explore.base[t]&&explore.lastGood?.tab===t&&!explore.fresh&&$('results').innerHTML){$('error').textContent=msg;exploreStale(true,msg);return}
+ exploreBaseFail(msg)
+};
+resetSolution=function(){
+ exploreBaseReset();exploreStale(false);
+ if(!started||!explore.base[t])$('explore').hidden=true
+};
+$('start').addEventListener('click',()=>{explore.fresh=true});
+
+function exploreAfterShow(r){
+ if(!started)return;
+ if(explore.fresh||!explore.base[t]){
+   explore.base[t]={model:structuredClone(d),r,answers:exploreAnswers(d,r),sig:exploreSig(d),question:$('question').innerHTML,drawing:$('drawing').innerHTML,graph:null,unitSig:null};
+   explore.fresh=false
+ }
+ explore.lastGood={tab:t,r};explore.current=exploreAnswers(d,r);
+ $('explore').hidden=false;
+ exploreRender(!$('explore').contains(document.activeElement));
+ exploreGraphs()
+}
+function exploreStale(on,msg=''){
+ explore.stale=on;
+ for(const id of ['steps','results','requested'])$(id).classList.toggle('xstale',on);
+ if(!on||$('explore').hidden)return;
+ $('xMini').innerHTML=$('drawing').innerHTML;
+ const s=$('xSentence');s.className='xSentence bad';s.textContent='✘ '+msg+' The last valid answer is shown greyed out.';
+ $('xTable').classList.add('xstale')
+}
+// Ghost overlay: the original graphs as faint dashed lines.
+function exploreGraphs(){
+ const b=explore.base[t],tab=t,sig=exploreSig(d),units=exploreUnitSig();
+ setTimeout(()=>exploreGhostGraphs(b,tab,sig,units),450)
+}
+function exploreGhostGraphs(b,tab,sig,units){
+ {
+   const g=$('graph');
+   if(t!==tab||!b||!g?.data||!window.Plotly)return;
+   if(sig===b.sig){b.graph=g.data.filter(tr=>tr.type==='bar'||String(tr.mode||'lines').includes('lines')).map(tr=>({type:tr.type||'scatter',x:[...tr.x],y:[...tr.y],xaxis:tr.xaxis,yaxis:tr.yaxis}));b.unitSig=units;return}
+   if(!b.graph||b.unitSig!==units||g.data.some(tr=>tr.name==='original'))return;
+   const ghost=b.graph.map(tr=>tr.type==='bar'?{type:'bar',x:tr.x,y:tr.y,xaxis:tr.xaxis,yaxis:tr.yaxis,name:'original',marker:{color:'rgba(0,0,0,0)',line:{color:'#7a8699',width:2}},hoverinfo:'skip',showlegend:false}:
+     {type:'scatter',mode:'lines',x:tr.x,y:tr.y,xaxis:tr.xaxis,yaxis:tr.yaxis,name:'original',line:{color:'#7a8699',width:1.6,dash:'dash'},opacity:.75,hoverinfo:'skip',showlegend:false});
+   Plotly.addTraces(g,ghost).then(()=>Plotly.relayout(g,{barmode:'overlay'})).catch(()=>{})
+ }
+}
+
+function exploreRow(f,b){
+ const k=f.key,v=exploreGet(d,k),has=b&&exploreFields(b.model).some(x=>x.key===k);
+ const reset='<button class="link" data-xreset="'+k+'" title="Reset this value"'+(has?'':' disabled')+'>↺</button>';
+ if(f.kind==='choice')return '<div class="xRow choice"><label>'+f.label+'</label><select data-xchoice="'+k+'">'+f.options.map(o=>'<option '+(o===v?'selected':'')+'>'+o+'</option>').join('')+'</select>'+reset+'</div>';
+ const units=exploreUnitChoices(d,k),u=exploreUnit(d,k);
+ const unit=units.length?'<select data-xunit="'+k+'">'+(u?'':'<option value="" selected>unit?</option>')+units.map(o=>'<option '+(o===u?'selected':'')+'>'+o+'</option>').join('')+'</select>':'<span class="xNote">'+(f.kind==='int'?'node':'')+'</span>';
+ let slider='<span></span>';
+ const orig=has?exploreFromBase(d,k,exploreBase(b.model,k)):null;
+ if(f.kind==='num'&&Number.isFinite(orig)&&orig!==0){
+   const lo=Math.min(0.25*orig,3*orig),hi=Math.max(0.25*orig,3*orig),step=(hi-lo)/100;
+   slider='<input type="range" data-xslide="'+k+'" min="'+lo+'" max="'+hi+'" step="'+step+'" value="'+Math.min(hi,Math.max(lo,v??orig))+'" aria-label="'+xEsc(f.label)+' slider 0.25× to 3×">'
+ }
+ return '<div class="xRow"><label>'+f.label+'</label><input type="number" step="'+(f.kind==='int'?1:'any')+'" data-xkey="'+k+'" value="'+xNum(v)+'" class="'+(v==null?'missing':'')+'">'+unit+slider+reset+'</div>'
+}
+function exploreRender(full){
+ const b=explore.base[t];if(!b)return;
+ const box=$('explore');
+ if(full||!$('xLeft')){
+   box.innerHTML='<div class="head row"><h2>'+icon('wand')+'Learn &amp; Explore: change a value and see what happens</h2><div class="actions"><button data-x="reset">↺ Reset all to original question</button><button data-x="save">Save this version</button><button data-x="compare">Compare</button></div></div>'+
+    '<div class="xGrid"><div class="xLeft" id="xLeft">'+exploreFields(d).map(f=>exploreRow(f,b)).join('')+'<p class="xNote">Sliders go from 0.25× to 3× of the value in the original question. Type a number for any other value.</p></div>'+
+    '<div><div class="xMini" id="xMini"></div><p class="xSentence" id="xSentence"></p><div class="xScroll" id="xTable"></div><p class="xNote">Dashed grey lines in the graphs and the deformed shape show the original question.</p></div></div>'+
+    '<div class="xTarget"><label><input type="checkbox" id="xTargetOn"'+(explore.targetOn?' checked':'')+'> I want an answer of...</label><span id="xTargetBox"'+(explore.targetOn?'':' hidden')+'></span></div><p class="pad" id="xTargetMsg">'+(explore.targetMsg||'')+'</p>'+
+    '<div class="pad" id="xCompare"></div>';
+   exploreTargetBox()
+ }
+ $('xMini').innerHTML=$('drawing').innerHTML;
+ const cur=explore.current||[],rows=exploreCompare(b.answers,cur);
+ const s=$('xSentence');s.className='xSentence';s.textContent=exploreSentence(b.model,d,b.answers,cur);
+ $('xTable').classList.remove('xstale');
+ $('xTable').innerHTML='<table><thead><tr><th>Answer</th><th>Original</th><th>New</th><th>Change</th></tr></thead><tbody>'+rows.map(r=>{
+   const change=r.pct==null?(r.dir==='same'?'—':'changed'):r.dir==='same'?'0%':(r.dir==='up'?'↑ ':r.dir==='down'?'↓ ':'')+(r.pct>0?'+':r.pct<0?'−':'')+explorePct(r.pct);
+   return '<tr><td>'+r.label+(r.unit?' ('+r.unit+')':'')+'</td><td>'+exploreFmt(r.a)+'</td><td>'+exploreFmt(r.b)+'</td><td class="'+(r.cls||'')+'">'+change+'</td></tr>'
+ }).join('')+'</tbody></table>';
+ if(explore.showCompare)exploreCompareView()
+}
+function exploreTargetBox(){
+ const outs=(explore.current||[]).filter(a=>'value'in a&&exploreTargetUnits[a.kind]),ins=exploreFields(d).filter(f=>f.kind==='num'&&typeof exploreGet(d,f.key)==='number'&&exploreGet(d,f.key)!==0);
+ const o=outs.find(a=>a.id===explore.tOut)||outs[0];
+ $('xTargetBox').innerHTML='<select id="xOut" aria-label="Answer">'+outs.map(a=>'<option value="'+a.id+'" '+(a===o?'selected':'')+'>'+a.label+'</option>').join('')+'</select> = '+
+  '<input type="number" step="any" id="xGoal" value="'+(explore.tGoal??'')+'" aria-label="Target value"><select id="xGoalUnit">'+Object.keys(exploreTargetUnits[o?.kind]||{}).map(u=>'<option>'+u+'</option>').join('')+'</select> by changing '+
+  '<select id="xIn" aria-label="Input to adjust">'+ins.map(f=>'<option value="'+f.key+'" '+(f.key===explore.tIn?'selected':'')+'>'+f.label+'</option>').join('')+'</select> <button class="primary" id="xFind">Find</button>'
+}
+// Change one value, then rerun the normal page update (or synchronously for tests).
+function exploreApply(k,v,sync=false){
+ exploreSet(d,k,v);
+ if(sync)exploreSync();else{editor();update()}
+ exploreFlash(k)
+}
+function exploreSync(){
+ closePop();clearTimeout(timer);version++;$('error').textContent='';question();editor();
+ try{t==='bar'?axialInputs(d):t==='beam'?beamInputs(d):trussInputs(d);draw()}catch(e){draw();fail(e.message);return}
+ try{const r=t==='bar'?runAxial(d,$('editor')):exploreSolve(d);resetSolution();show(r,true)}catch(e){fail(e.message)}
+}
+function exploreFlash(k){
+ for(const el of document.querySelectorAll('#question mark[data-key="'+k+'"],#summaryText,#xLeft [data-xkey="'+k+'"]')){
+   if(el.id==='summaryText'&&!/^(loads|points|moments|udls|segments|spans|members|nodes|gap|E|I)/.test(k))continue;
+   el.classList.remove('xflash');void el.offsetWidth;el.classList.add('xflash');setTimeout(()=>el.classList.remove('xflash'),2000)
+ }
+}
+function exploreResetAll(sync=false){
+ const b=explore.base[t];if(!b)return;
+ d=structuredClone(b.model);explore.targetMsg='';
+ if(t==='beam')cachedBeam=null;if(t==='truss')cachedTruss=null;
+ if(sync)exploreSync();else{editor();update()}
+}
+function exploreResetOne(k){
+ const b=explore.base[t];if(!b)return;
+ const f=exploreFields(b.model).find(x=>x.key===k);if(!f)return;
+ if(f.kind==='choice'){exploreApply(k,exploreGet(b.model,k));return}
+ const raw=explorePath(b.model,k);exploreWrite(d,k,raw===undefined?undefined:structuredClone(raw));
+ if(b.model.units&&k in b.model.units){d.units??={};d.units[k]=b.model.units[k]}
+ if(d.fmt){delete d.fmt[k];if(b.model.fmt?.[k])d.fmt[k]=b.model.fmt[k]}
+ editor();update();exploreFlash(k)
+}
+function exploreSave(){
+ const list=explore.saved[t];
+ list.push({question:$('question').textContent,answers:explore.current,model:structuredClone(d)});
+ let note='Saved as version '+list.length+'.';
+ if(list.length>5){list.shift();note='Saved. Only 5 versions are kept, so the oldest was removed.'}
+ explore.targetMsg=note;$('xTargetMsg').textContent=note
+}
+function exploreCompareView(){
+ const b=explore.base[t],list=explore.saved[t],cols=[{name:'Original',question:b.model?b.question.replace(/<[^>]+>/g,''):'',answers:b.answers},...list.map((v,i)=>({name:'Version '+(i+1),question:v.question,answers:v.answers,i}))];
+ if(!list.length){$('xCompare').innerHTML='<p class="xNote">Save a version first, then compare.</p>';return}
+ const ids=[...new Set(cols.flatMap(c=>c.answers.map(a=>a.id)))];
+ const cell=(c,id)=>{const a=c.answers.find(x=>x.id===id);return a?('text'in a?a.text:exploreFmt(Math.abs(a.value)<exploreTiny(c.answers,a.kind)?0:a.value)):'—'};
+ const label=id=>{const a=cols.map(c=>c.answers.find(x=>x.id===id)).find(Boolean);return a.label+(a.unit?' ('+a.unit+')':'')};
+ $('xCompare').innerHTML='<h3>Saved versions</h3><div class="scroll frame"><table><thead><tr><th></th>'+cols.map(c=>'<th>'+c.name+(c.i!=null?' <button class="link" data-xuse="'+c.i+'">use</button>':'')+'</th>').join('')+'</tr></thead><tbody>'+
+  '<tr><td>Question</td>'+cols.map(c=>'<td style="text-align:left;min-width:220px;font-size:12px">'+xEsc(c.question)+'</td>').join('')+'</tr>'+
+  ids.map(id=>'<tr><td>'+label(id)+'</td>'+cols.map(c=>'<td>'+cell(c,id)+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>'
+}
+const xValue=v=>Math.abs(v)>=1?v.toFixed(2):String(+v.toPrecision(4));
+function exploreFind(outId,goal,goalUnit,inKey,sync=false){
+ const a=(explore.current||[]).find(x=>x.id===outId),f=exploreFields(d).find(x=>x.key===inKey);
+ if(!a||!f||!Number.isFinite(goal))return 'Choose an answer, a target value and an input.';
+ const target=goal*(exploreTargetUnits[a.kind]?.[goalUnit]??1),res=exploreTarget(d,outId,target,inKey);
+ if(!res.ok)return res.message+'.';
+ const u=exploreUnit(d,inKey);
+ exploreApply(inKey,res.value,sync);
+ return 'To get '+a.label+' = '+goal+' '+goalUnit+', '+f.label+' must be '+xValue(res.value)+(u?' '+u:'')+' (bisection, '+res.iterations+' iterations).'
+}
+
+// Ghosts in the deformed-shape views (called from the animation paint functions).
+function exploreGhostBar(base,amp,n){const g=exploreGhost?.tab==='bar'?exploreGhost.r.q:null;if(!g||g.length!==n)return '';return g.map((u,i)=>line(base[i]+amp*u,56,base[i]+amp*u,148,'#7a8699',2,'stroke-dasharray="4 4"')).join('')}
+function exploreGhostBeam(sx,y0,full,total){const g=exploreGhost?.tab==='beam'?exploreGhost.r.plots:null;if(!g)return '';return '<polyline fill="none" stroke="#7a8699" stroke-width="2.2" stroke-dasharray="6 5" points="'+g.x.map((x,i)=>sx(Math.min(x,total))+','+(y0-g.v[i]*full)).join(' ')+'"/>'}
+function exploreGhostTruss(pts,map,full,n){const g=exploreGhost?.tab==='truss'?exploreGhost.r:null;if(!g||g.Q.length!==n)return '';const G=pts.map((p,j)=>[map.X(p.x+full*g.Q[2*j]),map.Y(p.y+full*g.Q[2*j+1])]);return g.members.map(m=>G[m.n1-1]&&G[m.n2-1]?line(...G[m.n1-1],...G[m.n2-1],'#7a8699',2.4,'stroke-dasharray="3 4"'):'').join('')}
+
+// Panel events.
+$('explore').addEventListener('input',e=>{
+ const el=e.target,k=el.dataset.xkey,s=el.dataset.xslide;
+ if(k){clearTimeout(explore.timer);const v=Number.isFinite(el.valueAsNumber)?el.valueAsNumber:null;
+   const sl=$('explore').querySelector('[data-xslide="'+k+'"]');if(sl&&v!=null)sl.value=v;
+   explore.timer=setTimeout(()=>exploreApply(k,v),200)}
+ if(s){const box=$('explore').querySelector('[data-xkey="'+s+'"]'),v=+(+el.value).toPrecision(6);box.value=v;exploreApply(s,v)}
+ if(el.id==='xGoal')explore.tGoal=el.value
+});
+$('explore').addEventListener('change',e=>{
+ const el=e.target;
+ if(el.dataset.xunit){exploreSetUnit(d,el.dataset.xunit,el.value);editor();update();exploreRender(true);return}
+ if(el.dataset.xchoice){exploreApply(el.dataset.xchoice,el.value);return}
+ if(el.id==='xTargetOn'){explore.targetOn=el.checked;$('xTargetBox').hidden=!el.checked}
+ if(el.id==='xOut'){explore.tOut=el.value;exploreTargetBox()}
+ if(el.id==='xIn')explore.tIn=el.value
+});
+$('explore').addEventListener('click',e=>{
+ const b=e.target.closest('button');if(!b)return;
+ if(b.dataset.xreset){exploreResetOne(b.dataset.xreset);return}
+ if(b.dataset.xuse!=null){d=structuredClone(explore.saved[t][+b.dataset.xuse].model);editor();update();return}
+ if(b.dataset.x==='reset')exploreResetAll();
+ if(b.dataset.x==='save')exploreSave();
+ if(b.dataset.x==='compare'){explore.showCompare=true;exploreCompareView()}
+ if(b.id==='xFind'){
+   explore.tOut=$('xOut').value;explore.tIn=$('xIn').value;explore.tGoal=$('xGoal').value;
+   $('xTargetMsg').textContent='Searching…';
+   setTimeout(()=>{explore.targetMsg=exploreFind($('xOut').value,$('xGoal').valueAsNumber,$('xGoalUnit').value,$('xIn').value);$('xTargetMsg').textContent=explore.targetMsg},10)
+ }
+});
+
+// Page tests for the panel (question text, diagram, reset). They run from the Run tests button.
+function runExploreUITests(){
+ const results=[],add=(test,name,pass,actual,expected)=>results.push({test,name,pass:!!pass,actual,expected});
+ const keep={t,d,started,states,dirty,base:explore.base,saved:explore.saved,lastGood:explore.lastGood,current:explore.current,cachedAxial,cachedBeam,cachedTruss};
+ explore.base={};explore.saved={bar:[],beam:[],truss:[]};
+ const open=(tab,i)=>{states={};d=null;load(tab);({bar:loadBarExample,beam:loadBeamExample,truss:loadTrussExample})[tab](i);started=true;explore.fresh=true;exploreSync()};
+ const req=()=>$('requested').textContent,row=id=>exploreCompare(explore.base[t].answers,explore.current).find(r=>r.id===id);
+ const run=(name,fn)=>{try{fn(name)}catch(e){add(name,'Runs without error',false,e.message,'no error')}};
+ run('Explore page · Axial P 60 → 90 kN, then (P back to 60) gap 0.12 → 0.2 mm',T=>{
+   open('bar',0);exploreApply('loads.0.P',90,true);
+   add(T,'Question shows P = 90 kN',$('question').textContent.includes('P = 90 kN'),$('question').textContent.slice(0,140),'… P = 90 kN …');
+   add(T,'Changed number highlighted',!!$('question').querySelector('mark.xflash[data-key="loads.0.P"]'),!!$('question').querySelector('mark.xflash'),true);
+   add(T,'Diagram label shows 90 kN',$('drawing').textContent.includes('90 kN'),$('drawing').textContent.includes('90 kN'),true);
+   add(T,'Gap stays closed in the table',row('gap').b==='closed',row('gap').b,'closed');
+   add(T,'Sentence',$('xSentence').textContent.startsWith('P increased by 50% (60 kN → 90 kN)'),$('xSentence').textContent,'P increased by 50% (60 kN → 90 kN) → …');
+   exploreApply('loads.0.P',60,true);exploreApply('gap',0.2,true);
+   add(T,'Gap open, R₃ = 0',row('gap').b==='open'&&row('R3').b===0,row('gap').b+', R₃ = '+row('R3').b,'open, R₃ = 0')
+ });
+ run('Explore page · Beam w1 12 → 24 kN/m',T=>{
+   open('beam',0);const before=req();exploreApply('udls.0.w',24,true);
+   add(T,'Question shows 24 kN/m on span 1',/24 kN\/m on span 1/.test($('question').textContent),$('question').textContent.match(/UDL w = [^.]*span 1/)?.[0],'UDL w = 24 kN/m on span 1');
+   const h=i=>{const l=$('drawing').querySelectorAll('g[data-key="udlspan.'+i+'"] line')[1];return l.y2.baseVal.value-l.y1.baseVal.value};
+   add(T,'Diagram UDL heights are equal',Math.abs(h(0)-h(1))<1e-9,h(0)+' and '+h(1),'equal');
+   add(T,'Steps and answers updated',req()!==before&&$('steps').querySelectorAll('.step').length===12,req().slice(0,80),'new answers, 12 steps')
+ });
+ run('Explore page · Truss load 150 → 300 kN',T=>{
+   open('truss',0);exploreApply('loads.0.P',300,true);
+   for(const id of ['F1','F2','F3'])add(T,id+' change +100%',Math.abs(row(id).pct-100)<1e-9,row(id).pct,100);
+   add(T,'T/C labels unchanged',['TC1','TC2','TC3'].every(id=>row(id).dir==='same'),['TC1','TC2','TC3'].map(id=>row(id).b).join(', '),'Tension, Compression, Compression')
+ });
+ run('Explore page · Target σ1 = 150 MPa by changing P',T=>{
+   open('bar',0);const msg=exploreFind('s1',150,'MPa','loads.0.P',true);
+   add(T,'Message',msg.startsWith('To get σ₁ = 150 MPa, P must be 37.50 kN'),msg,'To get σ₁ = 150 MPa, P must be 37.50 kN …');
+   const s1=explore.current.find(a=>a.id==='s1').value;add(T,'Applied: σ1 within 0.01%',Math.abs(s1-150)<=0.015,s1,150)
+ });
+ run('Explore page · Reset all restores question, diagram and answers',T=>{
+   for(const [tab,keys] of [['bar',[['loads.0.P',90],['gap',0.2]]],['beam',[['udls.0.w',24],['E',100]]],['truss',[['loads.0.P',300],['members.0.A',800]]]]){
+     open(tab,0);const q=$('question').innerHTML,dr=$('drawing').innerHTML,rq=req();
+     for(const [k,v] of keys)exploreApply(k,v,true);
+     const changed=req()!==rq;exploreResetAll(true);
+     const clean=s=>s.replace(/ ?xflash/g,'').replace(/ class=""/g,'');
+     add(T,tab+': question text identical',clean($('question').innerHTML)===clean(q),clean($('question').innerHTML)===clean(q),true);
+     add(T,tab+': diagram identical',$('drawing').innerHTML===dr,$('drawing').innerHTML===dr,true);
+     add(T,tab+': answers changed, then identical',changed&&req()===rq,changed&&req()===rq,true)
+   }
+ });
+ run('Explore page · Invalid change keeps the last answer greyed',T=>{
+   open('bar',0);exploreApply('segments.0.L',0,true);
+   add(T,'Error shown',$('error').textContent.length>0,$('error').textContent,'an error message');
+   add(T,'Last answer kept, greyed',$('results').classList.contains('xstale')&&$('results').innerHTML.length>0,$('results').classList.contains('xstale'),true);
+   exploreApply('segments.0.L',150,true);add(T,'Valid again',!$('results').classList.contains('xstale')&&!$('error').textContent,$('error').textContent||'no error','no error')
+ });
+ run('Explore page · Save and compare',T=>{
+   open('truss',0);exploreSave();exploreApply('loads.0.P',300,true);exploreSave();exploreCompareView();
+   const heads=[...$('xCompare').querySelectorAll('thead th')].map(th=>th.textContent.replace(' use',''));
+   add(T,'Compare columns',heads.join(',')===',Original,Version 1,Version 2',heads.join(','),',Original,Version 1,Version 2')
+ });
+ // Restore the page as it was.
+ states=keep.states;states[keep.t]={d:keep.d,started:keep.started,raw:null};
+ explore.base=keep.base;explore.saved=keep.saved;explore.lastGood=keep.lastGood;explore.current=keep.current;explore.fresh=false;
+ d=null;load(keep.t);dirty=keep.dirty;
+ return results
+}
 </script>
 </body></html>
