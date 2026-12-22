@@ -74,6 +74,7 @@ th{font-size:13px;font-weight:600;background:#f5f8fc;color:var(--mut);white-spac
 .verifiedAxial{display:inline-block;padding:3px 8px;background:#e6f7ee;color:#14653c;border-radius:6px;font-size:12px}
 .verifiedAxial.fail{color:#a72832;background:#ffe7e8}
 #testReport{width:min(94vw,900px);max-height:86vh;border:1px solid var(--line);border-radius:12px;padding:18px}
+mark.missingMark{background:#ffe3e1!important;color:#b21f26!important}
 #testReport::backdrop{background:#15253f66}
 #testReport table{width:100%;border-collapse:collapse;font-size:13px;margin-top:12px}
 #testReport td,#testReport th{padding:5px 8px;border-bottom:1px solid var(--line);text-align:left}
@@ -744,6 +745,601 @@ function runAxialTests(){
  }
  return results
 }
+// BEGIN beamSolver.js
+// FEMora beam solver. Euler-Bernoulli beam elements, elimination method.
+// Units: kN, m, kN·m, kN/m², m⁴, rad. Upward force and anticlockwise moment are positive.
+function solveBeam(nodes, elements, nodalLoads, supports) {
+  const need = (ok, message) => { if (!ok) throw Error(message); };
+  const n = nodes.length, nd = 2*n;
+  need(n >= 2 && elements.length === n-1, 'A beam needs at least 2 nodes and one element per span.');
+  need(nodes.every((x,i) => Number.isFinite(x) && (i === 0 || x > nodes[i-1])), 'Node positions must increase along the beam.');
+  const zeros = size => Array(size).fill(0);
+  const K = Array.from({length:nd}, () => zeros(nd)), F = zeros(nd), Feq = zeros(nd);
+
+  // 2 to 4. Element stiffness, UDL equivalent loads and assembly.
+  const els = elements.map(({E,I,w=0}, e) => {
+    const L = nodes[e+1]-nodes[e];
+    need([E,I].every(v => Number.isFinite(v) && v > 0), 'Element '+(e+1)+' needs positive E and I.');
+    need(Number.isFinite(w), 'Element '+(e+1)+' needs a numeric UDL.');
+    const EI = E*I, c = EI/L**3;
+    const base = [[12,6*L,-12,6*L],[6*L,4*L*L,-6*L,2*L*L],[-12,-6*L,12,-6*L],[6*L,2*L*L,-6*L,4*L*L]];
+    const k = base.map(row => row.map(v => c*v));
+    const feq = [w*L/2, w*L*L/12, w*L/2, -w*L*L/12];
+    const dofs = [2*e, 2*e+1, 2*e+2, 2*e+3];
+    dofs.forEach((a,i) => {
+      F[a] += feq[i]; Feq[a] += feq[i];
+      dofs.forEach((b,j) => { K[a][b] += k[i][j]; });
+    });
+    return {e:e+1, i:e, j:e+1, L, E, I, EI, w, c, base, k, feq, dofs};
+  });
+  const Fnodal = zeros(nd);
+  for (const {node, F:P=0, M=0} of nodalLoads) {
+    need(Number.isInteger(node) && node >= 1 && node <= n, 'Load node must be an existing node number.');
+    need(Number.isFinite(P) && Number.isFinite(M), 'Enter numeric nodal loads.');
+    F[2*node-2] += P; F[2*node-1] += M;
+    Fnodal[2*node-2] += P; Fnodal[2*node-1] += M;
+  }
+
+  // 5. Boundary conditions.
+  const known = [], values = zeros(nd);
+  for (const {node, type, settlement=0} of supports) {
+    need(Number.isInteger(node) && node >= 1 && node <= n, 'Support node must be an existing node number.');
+    need(['fixed','pin','roller'].includes(type), 'Support type must be fixed, pin or roller.');
+    need(Number.isFinite(settlement), 'Settlement must be a number.');
+    const v = 2*node-2;
+    need(!known.includes(v), 'Use one support per node.');
+    known.push(v); values[v] = settlement;
+    if (type === 'fixed') known.push(v+1);
+  }
+  known.sort((a,b) => a-b);
+  const free = [...Array(nd).keys()].filter(i => !known.includes(i));
+
+  // 6 and 7. Reduced system, Gaussian elimination with partial pivoting.
+  const Kr = free.map(i => free.map(j => K[i][j]));
+  const Fr = free.map(i => F[i] - known.reduce((s,j) => s + K[i][j]*values[j], 0));
+  const A = Kr.map((row,i) => [...row, Fr[i]]), m = free.length;
+  const scale = Math.max(1, ...K.map(row => Math.max(...row.map(Math.abs))));
+  for (let col = 0; col < m; col++) {
+    let p = col;
+    for (let r = col+1; r < m; r++) if (Math.abs(A[r][col]) > Math.abs(A[p][col])) p = r;
+    need(Math.abs(A[p][col]) > 1e-12*scale, 'Beam is not properly supported (mechanism)');
+    [A[col], A[p]] = [A[p], A[col]];
+    for (let r = col+1; r < m; r++) {
+      const f = A[r][col]/A[col][col];
+      for (let c = col; c <= m; c++) A[r][c] -= f*A[col][c];
+    }
+  }
+  const Q = values.slice(), x = zeros(m);
+  for (let r = m-1; r >= 0; r--) {
+    let s = A[r][m];
+    for (let c = r+1; c < m; c++) s -= A[r][c]*x[c];
+    x[r] = s/A[r][r];
+  }
+  free.forEach((d,i) => { Q[d] = x[i]; });
+
+  // 8. Reactions at the constrained DOFs.
+  const reactions = zeros(nd);
+  for (const d of known) reactions[d] = K[d].reduce((s,v,j) => s + v*Q[j], 0) - F[d];
+
+  // 9 and 10. End forces and diagrams.
+  const plots = {x:[], V:[], M:[], v:[], element:[]};
+  const endForces = els.map(el => {
+    const q = el.dofs.map(d => Q[d]);
+    const f = el.k.map((row,i) => row.reduce((s,v,j) => s + v*q[j], 0) - el.feq[i]);
+    const {L, w, EI} = el;
+    for (let p = 0; p <= 50; p++) {
+      if (p === 0 && el.e > 1) continue;
+      const xl = L*p/50, s = xl/L;
+      const N = [1-3*s*s+2*s**3, L*(s-2*s*s+s**3), 3*s*s-2*s**3, L*(-s*s+s**3)];
+      plots.x.push(nodes[el.i]+xl);
+      plots.V.push(f[0] + w*xl);
+      plots.M.push(-f[1] + f[0]*xl + w*xl*xl/2);
+      plots.v.push(N.reduce((t,Ni,i) => t + Ni*q[i], 0) + w*xl*xl*(L-xl)**2/(24*EI));
+      plots.element.push(el.e);
+    }
+    el.q = q; el.f = f;
+    return {element:el.e, q, f, V1:f[0], M1:f[1], V2:f[2], M2:f[3]};
+  });
+
+  // 11. Equilibrium: vertical reactions plus all vertical loads.
+  const totalLoad = els.reduce((s,el) => s + el.w*el.L, 0) + Fnodal.filter((_,i) => i%2 === 0).reduce((s,v) => s+v, 0);
+  const sumR = known.filter(d => d%2 === 0).reduce((s,d) => s + reactions[d], 0);
+  const residual = sumR + totalLoad;
+  const ok = Math.abs(residual) <= 1e-6*Math.max(1, Math.abs(totalLoad));
+  const peak = a => a.reduce((best,v,i) => Math.abs(v) > Math.abs(a[best]) ? i : best, 0);
+  const iv = peak(plots.V), im = peak(plots.M), id = peak(plots.v);
+  const steps = [
+    {kind:'given', title:'Given data and unit conversion', nodes, elements:els.map(({e,L,E,I,EI,w}) => ({e,L,E,I,EI,w}))},
+    {kind:'EIL3', title:'EI/L³ for each element', values:els.map(el => ({e:el.e, EI:el.EI, L:el.L, c:el.c}))},
+    {kind:'k', title:'Element stiffness matrices', values:els.map(el => ({e:el.e, L:el.L, c:el.c, base:el.base, k:el.k}))},
+    {kind:'K', title:'Global stiffness matrix', K},
+    {kind:'feq', title:'Equivalent load vector for each element', values:els.map(el => ({e:el.e, w:el.w, L:el.L, feq:el.feq, dofs:el.dofs}))},
+    {kind:'F', title:'Global load vector', F, Feq, Fnodal},
+    {kind:'bc', title:'Boundary conditions', known, values, free},
+    {kind:'reduced', title:'Reduced system', Kr, Fr, free},
+    {kind:'Q', title:'Solution', Q, free},
+    {kind:'R', title:'Reactions', reactions, known},
+    {kind:'end', title:'Element end forces', endForces},
+    {kind:'eq', title:'Equilibrium check', sumR, totalLoad, residual, ok}
+  ];
+  return {K, F, Q, reactions, endForces, plots, steps, ok, known, free, Kr, Fr, els,
+    maxV:{value:plots.V[iv], x:plots.x[iv]}, maxM:{value:plots.M[im], x:plots.x[im]},
+    maxDefl:{value:plots.v[id], x:plots.x[id]}};
+}
+
+function testBeam(log = console.log) {
+  let pass = true;
+  const check = (name, actual, expected) => {
+    const ok = Number.isFinite(actual) && Math.abs(actual-expected) <= Math.max(Math.abs(expected)*0.001, 1e-9);
+    if (!ok) pass = false;
+    log('[FEMora beam] '+(ok ? 'PASS ' : 'FAIL ')+name, {actual, expected});
+  };
+  try {
+    // Test 1: class question, fixed-roller-roller with two UDLs.
+    const E = 2e8, I = 4e-6;
+    const r = solveBeam([0,4,8], [{E,I,w:-12},{E,I,w:-24}], [],
+      [{node:1,type:'fixed'},{node:2,type:'roller'},{node:3,type:'roller'}]);
+    check('T1 EI/L³ (kN/m)', r.els[0].c, 12.5);
+    [-24,-16,-72,-16,-48,32].forEach((v,i) => check('T1 F'+(i+1), r.F[i], v));
+    [[128,32],[32,64]].forEach((row,i) => row.forEach((v,j) => check('T1 Kr'+(i+1)+(j+1)+'/12.5', r.Kr[i][j]/12.5, v)));
+    [-16,32].forEach((v,i) => check('T1 Fr'+(i+1), r.Fr[i], v));
+    check('T1 θ2 (rad)', r.Q[3], -0.0228571);
+    check('T1 θ3 (rad)', r.Q[5], 0.0514286);
+    check('T1 R1 (kN)', r.reactions[0], 17.1429);
+    check('T1 M1 (kN·m)', r.reactions[1], 6.85714);
+    check('T1 R2 (kN)', r.reactions[2], 87.4286);
+    check('T1 R3 (kN)', r.reactions[4], 39.4286);
+    check('T1 ΣR (kN)', r.reactions[0]+r.reactions[2]+r.reactions[4], 144);
+    check('T1 M at node 2 (kN·m)', r.plots.M[50], -34.2857);
+    check('T1 equilibrium', Number(r.ok), 1);
+    // Test 2: simply supported span with a UDL.
+    const s = solveBeam([0,4], [{E:800,I:1,w:-12}], [], [{node:1,type:'pin'},{node:2,type:'roller'}]);
+    check('T2 max BM (kN·m)', s.maxM.value, 24);
+    check('T2 max deflection (m)', Math.abs(s.maxDefl.value), 0.05);
+    check('T2 mid deflection (m)', s.plots.v[25], -0.05);
+    // Test 3: cantilever with a tip load.
+    const c = solveBeam([0,2], [{E:800,I:1,w:0}], [{node:2,F:-10,M:0}], [{node:1,type:'fixed'}]);
+    check('T3 tip v (m)', c.Q[2], -0.033333);
+    check('T3 tip θ (rad)', c.Q[3], -0.025);
+    check('T3 fixing moment (kN·m)', c.reactions[1], 20);
+    check('T3 equilibrium', Number(c.ok), 1);
+  } catch (error) {
+    log('[FEMora beam] FAIL error', {actual:error.message, expected:'no error'});
+    return false;
+  }
+  return pass;
+}
+// END beamSolver.js
+// FEMora beam module (engine side): question parser, unit conversion, mesh and tests.
+// Model values are stored exactly as written in the question, each with its own unit.
+// beamInputs() converts them to kN, m, kN/m², m⁴ just before solving.
+const beamUnitTable={
+ L:{mm:1e-3,cm:1e-2,m:1},
+ E:{GPa:1e6,MPa:1e3,'N/mm²':1e3,'kN/m²':1,Pa:1e-3},
+ I:{'mm⁴':1e-12,'cm⁴':1e-8,'m⁴':1},
+ EI:{'kN·m²':1,'N·m²':1e-3,'N·mm²':1e-9},
+ w:{'kN/m':1,'N/m':1e-3,'N/mm':1},
+ F:{kN:1,N:1e-3},
+ M:{'kN·m':1,'N·m':1e-3,'N·mm':1e-6}
+};
+const beamBaseUnit={L:'m',E:'kN/m²',I:'m⁴',EI:'kN·m²',w:'kN/m',F:'kN',M:'kN·m'};
+const beamField=k=>({L:'L',x:'L',from:'L',to:'L',b:'L',h:'L',E:'E',I:'I',EI:'EI',w:'w',P:'F',M:'M'})[k.split('.').at(-1)];
+const beamChoices=k=>Object.keys(beamUnitTable[beamField(k)]||{});
+function beamToBase(k,v,u){
+ if(v==null)return null;
+ const f=beamUnitTable[beamField(k)]?.[u];
+ if(f==null)return null;
+ return f<1?v/Math.round(1/f):v*f
+}
+function beamFromBase(k,v,u){
+ const f=beamUnitTable[beamField(k)][u];
+ return f<1?v*Math.round(1/f):v/f
+}
+const beamRaw=(model,k)=>k.split('.').reduce((o,p)=>o?.[p],model);
+const beamSub=n=>String(n).replace(/\d/g,c=>'₀₁₂₃₄₅₆₇₈₉'[c]);
+const beamSup=n=>String(n).replace(/[-\d]/g,c=>c==='-'?'⁻':'⁰¹²³⁴⁵⁶⁷⁸⁹'[c]);
+// Number as written: scientific (4×10⁶) if the question wrote it that way or it is very large/small.
+function beamNumber(v,style){
+ if(v==null)return '?';
+ if(v!==0&&(style==='sci'||Math.abs(v)>=1e6||Math.abs(v)<1e-3)){
+   const [m,p]=v.toExponential(10).split('e');
+   return String(+(+m).toPrecision(10))+'×10'+beamSup(+p)
+ }
+ return String(+v.toPrecision(12))
+}
+const beamMaterials={Steel:200,Aluminium:70,Copper:120,Brass:100,'Cast iron':100,Bronze:83,Titanium:110,Concrete:25,Timber:10};
+
+const beamUnitDefs=[
+ ['kn\\s*[·.*-]?\\s*m\\s*\\^?2(?!\\d)','kN·m²'],['n\\s*[·*-]\\s*mm\\s*\\^?2(?!\\d)','N·mm²'],['n\\s*[·*-]\\s*m\\s*\\^?2(?!\\d)','N·m²'],
+ ['kn\\s*\\/\\s*m\\s*\\^?2(?!\\d)','kN/m²'],['n\\s*\\/\\s*mm\\s*\\^?2(?!\\d)','N/mm²'],
+ ['gpa','GPa'],['mpa','MPa'],['pa(?![a-z])','Pa'],
+ ['kn\\s*\\/\\s*m(?![a-z^\\d])','kN/m'],['n\\s*\\/\\s*mm(?![a-z^\\d])','N/mm'],['n\\s*\\/\\s*m(?![a-z^\\d])','N/m'],
+ ['kn\\s*[·*-]?\\s*m(?![a-z^\\d])','kN·m'],['n\\s*[·*-]\\s*mm(?![a-z^\\d])','N·mm'],['n\\s*[·*-]\\s*m(?![a-z^\\d])','N·m'],
+ ['kn(?![a-z\\/])','kN'],['n(?![a-z\\/·*])','N'],
+ ['mm\\s*\\^?4(?!\\d)','mm⁴'],['cm\\s*\\^?4(?!\\d)','cm⁴'],['m\\s*\\^?4(?!\\d)','m⁴'],
+ ['mm(?![a-z^\\d])','mm'],['cm(?![a-z^\\d])','cm'],['m(?![a-z^\\d])','m']
+];
+const beamUnitField=u=>Object.keys(beamUnitTable).find(f=>u in beamUnitTable[f]);
+
+function parseBeamQuestion(text){
+ const s=text.replace(/[−–—]/g,'-').replace(/[‘’`]/g,"'")
+  .replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹⁻]+/g,m=>'^'+[...m].map(c=>c==='⁻'?'-':'⁰¹²³⁴⁵⁶⁷⁸⁹'.indexOf(c)).join(''))
+  .replace(/[₀-₉]/g,c=>'₀₁₂₃₄₅₆₇₈₉'.indexOf(c))
+  .replace(/(\d)\s*[×x*]\s*10\s*\^\s*\(?([+-]?\d+)\)?/gi,'$1e$2')
+  .replace(/(^|[^\w.])10\s*\^\s*([+-]?\d+)/g,'$11e$2')
+  .replace(/(\d),(?=\d{3}(?!\d))/g,'$1');
+ const NUM='((?:\\d+\\.?\\d*|\\.\\d+)(?:e[+-]?\\d+)?)';
+ const unitAlt='('+beamUnitDefs.map(d=>d[0]).join('|')+')?';
+ const qtyRx=new RegExp('(?<![\\w.^])'+NUM+'\\s*'+unitAlt,'gi');
+ const canonical=u=>{if(!u)return '';for(const [rx,c] of beamUnitDefs)if(new RegExp('^'+rx+'$','i').test(u.trim()))return c;return ''};
+ const qtys=[...s.matchAll(qtyRx)].map(m=>{
+   const unit=canonical(m[2]);
+   return {raw:m[1],value:Number(m[1]),unit,field:unit?beamUnitField(unit):null,pos:m.index,end:m.index+m[0].length,sci:/e/i.test(m[1]),used:false}
+ });
+ const ordinal={first:0,second:1,third:2,fourth:3,fifth:4,'1st':0,'2nd':1,'3rd':2,'4th':3,'5th':4};
+ const words={one:1,two:2,three:3,four:4,five:5};
+ const model={type:'beam',spans:[],supports:[],udls:[],points:[],moments:[],units:{},fmt:{},method:'Elimination',wants:[]};
+ const set=(k,q)=>{
+   if(!q){const a=k.split('.'),p=a.pop();a.reduce((o,m)=>o[m],model)[p]=null;return}
+   q.used=true;const a=k.split('.'),p=a.pop();a.reduce((o,m)=>o[m],model)[p]=q.value;
+   model.units[k]=q.unit;if(q.sci)model.fmt[k]='sci'
+ };
+ const before=(q,n=60)=>s.slice(Math.max(0,q.pos-n),q.pos);
+ const sentenceEnd=i=>{const m=/[.;](?!\d)/.exec(s.slice(i));return m?i+m.index:s.length};
+ const sentenceStart=i=>Math.max(s.lastIndexOf('.',i-1)+1,s.lastIndexOf(';',i-1)+1,0);
+
+ // Section and material.
+ const label=(q,rx)=>new RegExp('(?:'+rx+')\\s*(?:=|:|of|is|as)?\\s*$','i').test(before(q));
+ const pick=test=>qtys.find(q=>!q.used&&test(q));
+ const qEI=pick(q=>q.field==='EI'||label(q,'\\bEI'));
+ const qE=pick(q=>q.field==='E'||label(q,"\\bE\\b|young'?s modulus|modulus of elasticity|elastic modulus"));
+ const qI=pick(q=>q.field==='I'||label(q,'(?<![a-z])I\\b|moment of inertia|second moment of(?: the)? area'));
+ const qb=pick(q=>(q.field==='L'||!q.unit)&&label(q,'\\bb\\b|width|breadth'));
+ const qh=pick(q=>(q.field==='L'||!q.unit)&&label(q,'\\bh\\b|\\bd\\b|depth|height'));
+ let bh=null;
+ if(!qb&&!qh){
+   const m=new RegExp(NUM+'\\s*(mm|cm|m)?\\s*[x×*]\\s*'+NUM+'\\s*(mm|cm|m)\\b','i').exec(s);
+   if(m)bh=[qtys.find(q=>q.pos===m.index),qtys.find(q=>q.pos>m.index&&q.raw===m[3])]
+ }
+ const material=s.match(/\b(steel|alumini?um|copper|brass|cast[ -]iron|bronze|titanium|concrete|timber)\b/i);
+ model.material=material?Object.keys(beamMaterials).find(k=>k.toLowerCase()===material[1].toLowerCase().replace('aluminum','aluminium').replace('-',' ')):'';
+ if(qEI&&!qE&&!qI){model.section='EI';set('EI',qEI)}
+ else{
+   if(qE)set('E',qE);
+   else if(model.material){model.E=beamMaterials[model.material];model.units.E='GPa';model.assumedE=true}
+   else model.E=null;
+   if(qI){model.section='I';set('I',qI)}
+   else if(qb||qh||bh){model.section='bh';const [b,h]=bh||[qb,qh];if(!b?.unit&&h?.unit&&b)b.unit=h.unit;set('b',b);set('h',h)}
+   else {model.section='I';model.I=null}
+ }
+
+ // Spans: l1 = l2 = 4 m, AB = 3 m, two spans of 4 m, span L = 4 m, 4 m long.
+ const lengths=[];
+ for(const q of qtys){
+   if(q.used||(q.unit&&q.field!=='L'))continue;
+   const pre=before(q),chain=pre.match(/((?:\b[lL]_?\d\s*=\s*)+)$/),letters=pre.match(/\b([A-H])([A-H])\s*(?:=|:)\s*$/);
+   if(chain){q.used=true;for(const m of chain[1].matchAll(/\d/g))lengths.push({index:+m[0]-1,q});continue}
+   if(letters&&letters[2].charCodeAt(0)===letters[1].charCodeAt(0)+1){q.used=true;lengths.push({index:letters[1].charCodeAt(0)-65,q});continue}
+   if(/(?:\bspans?|\blength|\b[lL])\s*(?:[lL]\s*)?(?:=|:|of|is)?\s*(?:each\s+)?(?:of\s+)?$/i.test(pre)||(q.unit&&/^\s*(?:long|span)\b/i.test(s.slice(q.end)))){
+     q.used=true;lengths.push({index:null,q});continue
+   }
+ }
+ const countWord=s.match(/\b(one|two|three|four|five|[1-5])\s+(?:equal\s+)?spans?\b/i);
+ let N=Math.max(countWord?(words[countWord[1].toLowerCase()]||+countWord[1]):0,...lengths.map(l=>l.index==null?0:l.index+1));
+ // Support positions such as "roller supports at 4 m and 8 m" also fix the span layout.
+ const supportWords={Fixed:'fixed|built[- ]?in|clamped|encastr[eé]e?',Pin:'pinned|hinged|hinge|pin',Roller:'rollers?'};
+ const targetRx=w=>new RegExp('(?:'+w+')\\s*(?:supports?|supported|ends?|joints?)?\\s*(?:at|on)\\s+((?:[^.;,]|\\.(?=\\d)|,(?=\\s*(?:and\\s+)?(?:[A-H]\\b|node|\\d|the\\s+(?:left|right))))*)','gi');
+ const clauses=[];
+ for(const [type,w] of Object.entries(supportWords))for(const m of s.matchAll(targetRx(w))){
+   let target=m[1];
+   const cut=new RegExp('\\b(?:'+Object.values(supportWords).join('|')+')\\b','i').exec(target);
+   if(cut)target=target.slice(0,cut.index);
+   clauses.push({type,target,pos:m.index+m[0].length-m[1].length})
+ }
+ const positionQtys=[];
+ for(const c of clauses)for(const q of qtys)if(!q.used&&q.pos>=c.pos&&q.pos<c.pos+c.target.length&&(q.field==='L'))positionQtys.push(q);
+ if(!N&&!lengths.length&&positionQtys.length){
+   const base=positionQtys.map(q=>beamToBase('x',q.value,q.unit)).filter(v=>v>0).sort((a,b)=>a-b);
+   N=base.length
+ }
+ if(!N)N=Math.max(1,lengths.length&&lengths.every(l=>l.index==null)?1:0);
+ if(!N)N=1;
+ for(let i=0;i<N;i++)model.spans.push({L:null});
+ const shared=lengths.find(l=>l.index==null);
+ for(let i=0;i<N;i++){
+   const own=lengths.find(l=>l.index===i)||shared;
+   set('spans.'+i+'.L',own?.q||null)
+ }
+ if(!lengths.length&&positionQtys.length){
+   // Lengths from the support positions, in the unit of the question.
+   const sorted=[...positionQtys].sort((a,b)=>beamToBase('x',a.value,a.unit)-beamToBase('x',b.value,b.unit));
+   let prev=0;
+   sorted.forEach((q,i)=>{if(i<N){const v=beamToBase('x',q.value,q.unit);model.spans[i].L=+beamFromBase('x',v-prev,q.unit).toPrecision(12);model.units['spans.'+i+'.L']=q.unit;prev=v}})
+ }
+ const spanX=[0];
+ model.spans.forEach((sp,i)=>spanX.push(spanX[i]+(beamToBase('spans.'+i+'.L',sp.L,model.units['spans.'+i+'.L']||'m')??NaN)));
+ const totalX=spanX.at(-1);
+
+ // Supports.
+ const sup=Array(N+1).fill(null);
+ const resolve=target=>{
+   const nodes=[];
+   for(const part of target.split(/,|\band\b|&/i)){
+     const p=part.trim();
+     if(!p)continue;
+     if(/\bboth ends\b|\bends\b|\beither end\b/i.test(p)){nodes.push(0,N);continue}
+     if(/\bleft\b|\bstart\b/i.test(p)){nodes.push(0);continue}
+     if(/\bright\b/i.test(p)){nodes.push(N);continue}
+     if(/\b(?:intermediate|middle|interior|central|centre|center)\b/i.test(p)){for(let j=1;j<N;j++)nodes.push(j);continue}
+     const node=p.match(/\bnode\s*(\d+)/i);if(node){nodes.push(+node[1]-1);continue}
+     const q=new RegExp('^(?:x\\s*=\\s*)?'+NUM+'\\s*(mm|cm|m)?\\b','i').exec(p);
+     if(q){const x=beamToBase('x',+q[1],q[2]||model.units['spans.0.L']||'m');const j=spanX.findIndex(v=>Math.abs(v-x)<=1e-9*Math.max(1,totalX));if(j>=0)nodes.push(j);continue}
+     const letter=p.match(/(?:^|\s)([A-H])\b/);if(letter){nodes.push(letter[1].charCodeAt(0)-65);continue}
+   }
+   return nodes.filter(j=>j>=0&&j<=N)
+ };
+ for(const c of clauses)for(const j of resolve(c.target))sup[j]??=c.type;
+ for(const [type,w] of Object.entries(supportWords)){
+   for(const m of s.matchAll(new RegExp('\\b(left|right)(?:[- ]hand)?\\s+(?:end\\s+|support\\s+)?(?:is\\s+)?(?:'+w+')','gi')))sup[m[1].toLowerCase()==='left'?0:N]??=type;
+   if(new RegExp('\\bboth\\s+ends\\s+(?:are\\s+)?(?:'+w+')','i').test(s)){sup[0]??=type;sup[N]??=type}
+ }
+ if(/\bpropped cantilever\b/i.test(s)){sup[0]??='Fixed';sup[N]??='Roller'}
+ if(/\bcantilever\b/i.test(s)&&!sup.includes('Fixed'))sup[0]='Fixed';
+ if(/\bsimply[- ]supported\b(?!\s+at)/i.test(s)&&sup.every(v=>v==null)){sup[0]='Pin';for(let j=1;j<=N;j++)sup[j]='Roller'}
+ if(/\bcontinuous\b/i.test(s))for(let j=1;j<N;j++)sup[j]??='Roller';
+ model.supports=sup.map(v=>v||'None');
+
+ // UDLs: every value with a kN/m, N/m or N/mm unit.
+ const spanTarget=text=>{
+   if(/\b(?:whole|entire|full|complete)\b|\bthroughout\b|\ball spans\b/i.test(text))return {whole:true};
+   const ord=text.match(/\b(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th)\s+span\b/i);if(ord)return {span:ordinal[ord[1].toLowerCase()]};
+   const num=text.match(/\bspan\s*(\d)\b/i);if(num)return {span:+num[1]-1};
+   const letters=text.match(/\b(?:span\s+|on\s+|over\s+)([A-H])([A-H])\b/);if(letters)return {span:letters[1].charCodeAt(0)-65};
+   return null
+ };
+ const wq=qtys.filter(q=>!q.used&&(q.field==='w'||!q.unit&&label(q,'\\bw\\b|\\budl\\b|uniformly distributed load')));
+ const untargeted=[];
+ wq.forEach((q,i)=>{
+   const k='udls.'+i+'.';
+   const stop=Math.min(wq[i+1]?.pos??s.length,sentenceEnd(q.end));
+   const after=s.slice(q.end,stop),pre=s.slice(Math.max(sentenceStart(q.pos),wq[i-1]?.end??0),q.pos);
+   const udl={w:null};model.udls.push(udl);set(k+'w',q);
+   const part=new RegExp('\\bfrom\\s+(?:x\\s*=\\s*)?'+NUM+'\\s*(mm|cm|m)?\\s*(?:to|-)\\s*(?:x\\s*=\\s*)?'+NUM+'\\s*(mm|cm|m)?','i').exec(after);
+   if(part){
+     const a=qtys.find(x=>x.pos===q.end+part.index+part[0].indexOf(part[1])),b=qtys.find(x=>x.pos>(a?.pos??0)&&x.raw===part[3]&&x.pos<q.end+part.index+part[0].length);
+     if(a&&!a.unit)a.unit=b?.unit||'';
+     udl.from=null;udl.to=null;set(k+'from',a);set(k+'to',b);return
+   }
+   const target=spanTarget(after)||spanTarget(pre);
+   if(target?.whole)udl.span='all';
+   else if(target)udl.span=target.span;
+   else untargeted.push(udl)
+ });
+ // A UDL named without a number is kept, so it can be asked for.
+ if(!wq.length&&/\b(?:udl|uniformly distributed load|distributed load)\b/i.test(s)){
+   const m=s.match(/\b(?:udl|uniformly distributed load|distributed load)\b/i),t=spanTarget(s.slice(m.index,sentenceEnd(m.index)));
+   model.udls.push({w:null,span:t&&!t.whole?t.span:'all'});model.units['udls.0.w']='kN/m'
+ }
+ if(untargeted.length===N&&N>1)untargeted.forEach((u,i)=>u.span=i);
+ else for(const u of untargeted)u.span='all';
+
+ // Point loads and moments.
+ const locate=(after,pre)=>{
+   const ctx=after+' '+pre;
+   const atX=new RegExp('\\bat\\s+(?:a\\s+distance\\s+of\\s+)?(?:x\\s*=\\s*)?'+NUM+'\\s*(mm|cm|m)?(?:\\s+from\\s+(?:the\\s+)?(left|right|support\\s+[A-H]|end\\s+[A-H]|[A-H]\\b|fixed end))?','i').exec(after);
+   if(atX)return {x:atX,fromRight:/right/i.test(atX[3]||'')};
+   if(/\bat\s+(?:the\s+)?(?:free\s+end|tip|end of the cantilever)/i.test(ctx))return {at:sup[N]==='None'?N:sup[0]==='None'?0:N};
+   if(/\bat\s+(?:the\s+)?right(?:[- ]hand)?\s+end/i.test(ctx))return {at:N};
+   if(/\bat\s+(?:the\s+)?left(?:[- ]hand)?\s+end/i.test(ctx))return {at:0};
+   const mid=ctx.match(/\bat\s+(?:the\s+)?(?:mid[- ]?span|middle|centre|center|mid[- ]?point)(?:\s+of\s+(?:the\s+)?(first|second|third|span\s*\d|[A-H][A-H]))?/i);
+   if(mid){const t=mid[1]?spanTarget((mid[1].length===2&&/^[A-H]{2}$/.test(mid[1])?'span ':'')+mid[1]+(/span/i.test(mid[1])?'':' span')):null;return {mid:t?.span??'all'}}
+   const node=ctx.match(/\bat\s+node\s*(\d+)/i);if(node)return {at:+node[1]-1};
+   const letter=ctx.match(/\bat\s+(?:point\s+|support\s+|joint\s+)?([A-H])\b/);if(letter)return {at:letter[1].charCodeAt(0)-65};
+   return null
+ };
+ const loadQ=qtys.filter(q=>!q.used&&(q.field==='F'||q.field==='M'||!q.unit&&label(q,'\\b[PWM]_?\\d*|\\bload|\\bforce|\\bmoment|\\bcouple')));
+ loadQ.forEach((q,i)=>{
+   const isM=q.field==='M'||!q.unit&&label(q,'\\bM_?\\d*|\\bmoment|\\bcouple');
+   const stop=Math.min(loadQ[i+1]?.pos??s.length,sentenceEnd(q.end));
+   const after=s.slice(q.end,stop),pre=s.slice(Math.max(sentenceStart(q.pos),loadQ[i-1]?.end??0),q.pos);
+   const list=isM?model.moments:model.points,k=(isM?'moments.':'points.')+list.length+'.';
+   const item={};list.push(item);set(k+(isM?'M':'P'),q);
+   const where=locate(after,pre);
+   if(where?.x){const xq=qtys.find(x=>x.pos===q.end+where.x.index+where.x[0].indexOf(where.x[1],2));if(xq&&!xq.unit)xq.unit='';item.x=null;set(k+'x',xq||null);if(where.fromRight)item.fromRight=true}
+   else if(where?.at!=null)item.at=where.at;
+   else if(where?.mid!=null)item.mid=where.mid;
+   else item.x=null;
+   if(isM){
+     const ctx=after+' '+pre;
+     if(/anti-?clockwise|counter-?clockwise|\bccw\b/i.test(ctx))item.cw=false;
+     else if(/clockwise|\bcw\b/i.test(ctx))item.cw=true;
+     else {item.cw=true;item.dirAssumed=true}
+   }else item.up=/\bupward|\bupwards\b|\bacting up\b/i.test(after+' '+pre);
+ });
+ if(!loadQ.length&&!model.udls.length&&/\b(?:point|concentrated)\s+load\b|\bload\s+P\b/i.test(s)){
+   const m=s.match(/\b(?:point|concentrated)\s+load\b|\bload\s+P\b/i),where=locate(s.slice(m.index,sentenceEnd(m.index)),'');
+   const item={P:null,up:false};if(where?.at!=null)item.at=where.at;else if(where?.mid!=null)item.mid=where.mid;else item.x=null;
+   model.points.push(item);model.units['points.0.P']='kN';if('x'in item)model.units['points.0.x']='m'
+ }
+ const targets=s.match(/\b(?:find|calculate|determine|compute|evaluate|obtain|draw)\b[\s\S]*/i)?.[0]||'';
+ for(const [rx,name] of [[/deflection|displacement/i,'deflection'],[/slope|rotation/i,'slope'],[/bending moment|\bbmd\b|moment/i,'moment'],[/shear|\bsfd\b/i,'shear'],[/reaction/i,'reaction']])if(rx.test(targets))model.wants.push(name);
+ model.initial={units:{...model.units},values:Object.fromEntries(Object.keys(model.units).map(k=>[k,beamRaw(model,k)])),fmt:{...model.fmt}};
+ return model
+}
+
+// Missing values and units: never guess, ask instead.
+function beamIssues(model){
+ const missing=[],unknown=[];
+ const inspect=(k,symbol)=>{
+   const v=beamRaw(model,k);
+   if(v==null||!Number.isFinite(v))missing.push(symbol);
+   else if(!model.units[k])unknown.push(symbol)
+ };
+ const many=model.spans.length>1;
+ model.spans.forEach((_,i)=>inspect('spans.'+i+'.L','L'+(many?beamSub(i+1):'')));
+ if(model.section==='EI')inspect('EI','EI');
+ else{
+   inspect('E','E');
+   if(model.section==='bh'){inspect('b','b');inspect('h','h')}else inspect('I','I')
+ }
+ model.udls.forEach((u,i)=>{
+   const n=model.udls.length>1?beamSub(i+1):'';
+   inspect('udls.'+i+'.w','w'+n);
+   if('from'in u){inspect('udls.'+i+'.from','UDL start'+n);inspect('udls.'+i+'.to','UDL end'+n)}
+ });
+ for(const [list,sym] of [['points','P'],['moments','M']])model[list].forEach((p,i)=>{
+   const n=model[list].length>1?beamSub(i+1):'';
+   inspect(list+'.'+i+'.'+sym,sym+n);
+   if('x'in p)inspect(list+'.'+i+'.x','x of '+sym+n)
+ });
+ if(model.supports.every(v=>v==='None'))missing.push('supports');
+ if(!model.udls.length&&!model.points.length&&!model.moments.length)missing.push('loads');
+ return [missing.length?'Values missing: '+missing.join(', ')+'.':'',
+   unknown.length?'Please select the unit for '+[...new Set(unknown)].join(', ')+'.':''].filter(Boolean).join(' ')
+}
+
+// Convert to kN, m, kN/m², m⁴ and build the FEM mesh. Called only just before solving.
+function beamInputs(model){
+ const issues=beamIssues(model);
+ if(issues)throw Error(issues);
+ const base=k=>beamToBase(k,beamRaw(model,k),model.units[k]);
+ const L=model.spans.map((_,i)=>base('spans.'+i+'.L'));
+ if(!L.every(v=>v>0))throw Error('Span lengths must be positive.');
+ const spanX=[0];L.forEach((v,i)=>spanX.push(spanX[i]+v));
+ const total=spanX.at(-1),eps=1e-9*total;
+ let E,I,EI;
+ if(model.section==='EI'){EI=base('EI');E=EI;I=1}
+ else{
+   E=base('E');
+   I=model.section==='bh'?base('b')*base('h')**3/12:base('I');
+   EI=E*I
+ }
+ if(!(EI>0))throw Error('E and I must be positive.');
+ const position=(p,list,i)=>{
+   if('x'in p){const x=base(list+'.'+i+'.x');return p.fromRight?total-x:x}
+   if(p.at!=null)return spanX[p.at];
+   if(p.mid!=null)return p.mid==='all'?total/2:spanX[p.mid]+L[p.mid]/2;
+   return null
+ };
+ const points=model.points.map((p,i)=>({x:position(p,'points',i),F:(p.up?1:-1)*base('points.'+i+'.P')}));
+ const moments=model.moments.map((p,i)=>({x:position(p,'moments',i),M:(p.cw?-1:1)*base('moments.'+i+'.M')}));
+ const udls=model.udls.map((u,i)=>{
+   const w=base('udls.'+i+'.w');
+   if('from'in u)return {a:base('udls.'+i+'.from'),b:base('udls.'+i+'.to'),w};
+   if(u.span==='all'||u.span==null)return {a:0,b:total,w};
+   if(!(u.span>=0&&u.span<L.length))throw Error('UDL span number must be an existing span.');
+   return {a:spanX[u.span],b:spanX[u.span+1],w}
+ });
+ for(const p of [...points,...moments])if(!(p.x>=-eps&&p.x<=total+eps))throw Error('Load positions must lie on the beam.');
+ for(const u of udls)if(!(u.a>=-eps&&u.b<=total+eps&&u.b>u.a))throw Error('UDL start and end must lie on the beam, with start before end.');
+ const cuts=[...spanX];
+ for(const x of [...points.map(p=>p.x),...moments.map(p=>p.x),...udls.flatMap(u=>[u.a,u.b])])
+   if(!cuts.some(v=>Math.abs(v-x)<=eps))cuts.push(Math.min(total,Math.max(0,x)));
+ cuts.sort((a,b)=>a-b);
+ const nodeAt=x=>cuts.findIndex(v=>Math.abs(v-x)<=eps)+1;
+ const elements=cuts.slice(1).map((b,i)=>{
+   const a=cuts[i],mid=(a+b)/2;
+   return {E,I,w:-udls.filter(u=>u.a<mid&&mid<u.b).reduce((s,u)=>s+u.w,0)}
+ });
+ const nodalLoads=[...points.map(p=>({node:nodeAt(p.x),F:p.F,M:0})),...moments.map(p=>({node:nodeAt(p.x),F:0,M:p.M}))];
+ const supports=model.supports.map((type,j)=>type==='None'?null:{node:nodeAt(spanX[j]),type:type.toLowerCase()}).filter(Boolean);
+ const spanNodes=spanX.map(nodeAt);
+ return {nodes:cuts,elements,nodalLoads,supports,spanX,spanNodes,total,E,I,EI,points,moments,udls,L}
+}
+function runBeam(model){
+ const input=beamInputs(model);
+ const r=solveBeam(input.nodes,input.elements,input.nodalLoads,input.supports);
+ r.input=input;
+ return r
+}
+
+const beamExamples=[
+ ['1 · Class question: fixed + 2 rollers','For the beam shown in figure, determine the deflections. Fixed at left end, roller supports at 4 m and 8 m. UDL 12 kN/m on the first span and 24 kN/m on the second span. E = 200 GPa, I = 4×10⁶ mm⁴, l1 = l2 = 4 m.'],
+ ['2 · Simply supported, UDL','A simply supported beam of span L = 4 m carries a UDL of 12 kN/m over the whole span. EI = 800 kN·m². Find the maximum bending moment and the mid-span deflection.'],
+ ['3 · Cantilever, tip load','A cantilever of length L = 2 m is fixed at the left end and carries a point load of 10 kN at the free end. EI = 800 kN·m². Find the tip deflection, slope and fixing moment.'],
+ ['4 · Class question in other units','For the beam shown in figure, determine the deflections. Fixed at left end, roller supports at 4000 mm and 8000 mm. E = 200000 MPa, I = 400 cm⁴, l1 = l2 = 4000 mm, w = 12 N/mm and 24 N/mm.'],
+ ['5 · Point load at 2 m','A simply supported beam of span 4 m carries a point load of 20 kN at 2 m from A. EI = 800 kN·m². Find the deflection and bending moment.'],
+ ['6 · Partial UDL','A simply supported beam of span L = 4 m carries a UDL of 10 kN/m from 0 m to 2 m. EI = 800 kN·m². Find the reactions and bending moment.'],
+ ['7 · Cantilever, end moment','A cantilever of length L = 2 m is fixed at the left end. A moment of 10 kN·m acts clockwise at the free end. E = 200 GPa, I = 4×10⁶ mm⁴. Find the slope and deflection.'],
+ ['8 · Missing values','A simply supported steel beam carries a UDL over the whole span. Find the maximum deflection.']
+];
+// Expected values: tests 1 to 3 from the assignment (checked by the three-moment
+// equation and standard formulas); 5 to 7 from standard formulas PL/4, PL³/48EI, ML/EI, ML²/2EI and statics.
+const class1={EIL3:12.5,F:[-24,-16,-72,-16,-48,32],theta2:-0.0228571,theta3:0.0514286,R1:17.1429,M1:6.85714,R2:87.4286,R3:39.4286,Mnode2:-34.2857};
+const beamTestCases=[
+ {name:'Beam test 1 · Class question',question:()=>beamExamples[0][1],expect:class1,
+  understood:'2 spans: 4 m + 4 m | Node 1 fixed, node 2 roller, node 3 roller | UDL 12 kN/m on span 1, 24 kN/m on span 2 | E = 200 GPa, I = 4×10⁶ mm⁴ | Elimination method'},
+ {name:'Beam test 2 · Simply supported UDL',question:()=>beamExamples[1][1],expect:{maxM:24,midDefl:-0.05}},
+ {name:'Beam test 3 · Cantilever tip load',question:()=>beamExamples[2][1],expect:{tipV:-0.033333,tipTheta:-0.025,fixM:20}},
+ {name:'Beam test 4 · Class question in other units',question:()=>beamExamples[3][1],expect:class1,
+  shown:{'E':'200000 MPa','I':'400 cm⁴','spans.0.L':'4000 mm','spans.1.L':'4000 mm','udls.0.w':'12 N/mm','udls.1.w':'24 N/mm'}},
+ {name:'Beam test 5 · Point load creates a node',question:()=>beamExamples[4][1],expect:{nodes:3,maxM:20,midDefl:-0.0333333}},
+ {name:'Beam test 6 · Partial UDL creates nodes',question:()=>beamExamples[5][1],expect:{nodes:3,R1:15,Rlast:5}},
+ {name:'Beam test 7 · Clockwise end moment',question:()=>beamExamples[6][1],expect:{tipV:-0.025,tipTheta:-0.025,fixM:10}},
+ {name:'Beam test 8 · Missing values',question:()=>beamExamples[7][1],missing:'Values missing: L, I, w.',assumedE:200}
+];
+function runBeamTests(){
+ const results=[],add=(test,name,pass,actual,expected)=>results.push({test,name,pass:!!pass,actual,expected});
+ const close=(a,e)=>Number.isFinite(a)&&Math.abs(a-e)<=Math.max(Math.abs(e)*0.001,1e-9);
+ let self=false;
+ const lines=[];
+ try{self=testBeam((m,o)=>lines.push([m,o]))}catch(e){lines.push(['[FEMora beam] FAIL '+e.message,{}])}
+ for(const [m,o] of lines)add('testBeam()',m.replace(/^\[FEMora beam\] (PASS|FAIL) /,''),m.includes('] PASS'),o.actual,o.expected);
+ add('testBeam()','Overall result',self,self,true);
+ for(const t of beamTestCases){
+   try{
+     const model=parseBeamQuestion(t.question()),issues=beamIssues(model);
+     if(t.missing){
+       add(t.name,'Message',issues===t.missing,issues||'(none)',t.missing);
+       let waited=false;try{runBeam(model)}catch(e){waited=/Values missing/.test(e.message)}
+       add(t.name,'Solver waits for the values',waited,waited?'waits':'solved anyway','waits');
+       add(t.name,'E assumed from material (GPa)',model.assumedE&&model.E===t.assumedE,model.E,t.assumedE);
+       continue
+     }
+     add(t.name,'No missing values or units',issues==='',issues||'(none)','(none)');
+     const r=runBeam(model),x=r.plots.x,at=v=>x.findIndex(p=>Math.abs(p-v)<1e-9);
+     const e=t.expect,n=r.input.nodes.length;
+     const value={
+       EIL3:()=>r.els[0].c,theta2:()=>r.Q[3],theta3:()=>r.Q[5],R1:()=>r.reactions[0],M1:()=>r.reactions[1],
+       R2:()=>r.reactions[2],R3:()=>r.reactions[4],Mnode2:()=>r.plots.M[at(4)],maxM:()=>r.maxM.value,
+       midDefl:()=>r.plots.v[at(r.input.total/2)],tipV:()=>r.Q[2*n-2],tipTheta:()=>r.Q[2*n-1],fixM:()=>r.reactions[1],
+       nodes:()=>n,Rlast:()=>r.reactions[2*n-2]
+     };
+     for(const [k,v] of Object.entries(e)){
+       if(k==='F')v.forEach((f,i)=>add(t.name,'F'+(i+1)+' (kN or kN·m)',close(r.F[i],f),r.F[i],f));
+       else add(t.name,k,close(value[k](),v),value[k](),v)
+     }
+     add(t.name,'Equilibrium check',r.ok,r.ok,true);
+     if(t.shown)for(const [k,v] of Object.entries(t.shown)){
+       const shown=beamNumber(beamRaw(model,k),model.fmt[k])+' '+model.units[k];
+       add(t.name,'Shown as written: '+k,shown===v,shown,v)
+     }
+     if(t.understood){const u=beamSummary(model);add(t.name,'I understood summary',u===t.understood,u,t.understood)}
+   }catch(err){add(t.name,'Runs without error',false,err.message,'no error')}
+ }
+ return results
+}
+// The "I understood:" line, built from the model values as written.
+function beamSummary(model){
+ const show=k=>{const v=beamRaw(model,k);return v==null?'?':beamNumber(v,model.fmt[k])+' '+(model.units[k]||'unit?')};
+ const N=model.spans.length;
+ const spans=N+(N===1?' span: ':' spans: ')+model.spans.map((_,i)=>show('spans.'+i+'.L')).join(' + ');
+ const supports=model.supports.map((s,j)=>'Node '+(j+1)+' '+(s==='None'?'free':s.toLowerCase())).join(', ').replace(/, Node/g,', node');
+ const loads=[
+   ...(model.udls.length?['UDL '+model.udls.map((u,i)=>show('udls.'+i+'.w')+' '+('from'in u?'from '+show('udls.'+i+'.from')+' to '+show('udls.'+i+'.to'):u.span==='all'?'on the whole beam':'on span '+(u.span+1))).join(', ')]:[]),
+   ...model.points.map((p,i)=>'P = '+show('points.'+i+'.P')+(p.up?' up':' down')+' at '+beamWhere(model,p,'points',i)),
+   ...model.moments.map((p,i)=>'M = '+show('moments.'+i+'.M')+(p.cw?' clockwise':' anticlockwise')+(p.dirAssumed?' (assumed)':'')+' at '+beamWhere(model,p,'moments',i))
+ ].join(' | ');
+ const section=model.section==='EI'?'EI = '+show('EI'):'E = '+show('E')+(model.assumedE?' (assumed)':'')+', '+(model.section==='bh'?'b = '+show('b')+', h = '+show('h'):'I = '+show('I'));
+ return [spans,supports,loads||'no loads',section,'Elimination method'].join(' | ')
+}
+function beamWhere(model,p,list,i){
+ if('x'in p){const v=beamRaw(model,list+'.'+i+'.x');return 'x = '+(v==null?'?':beamNumber(v,model.fmt[list+'.'+i+'.x'])+' '+(model.units[list+'.'+i+'.x']||'unit?'))+(p.fromRight?' from the right':'')}
+ if(p.at!=null)return 'node '+(p.at+1);
+ if(p.mid!=null)return p.mid==='all'?'midspan':'middle of span '+(p.mid+1);
+ return '?'
+}
+function runAllTests(){return [...runAxialTests(),...runBeamTests()]}
 </script>
 <script>
 'use strict';
@@ -765,10 +1361,11 @@ const samples={
 let t='bar',d,dirty=false,started=false,timer,version=0,tips=[],states={},labels={},anim,delay;
 $('mode').textContent='Browser solver';
 const names={bar:'Axial Bar',beam:'Beam',truss:'Truss'},titles=['Given data','Element stiffness matrices','Global stiffness and load vector','Boundary conditions','Reduced equation','Displacements','Element forces and stresses','Support reactions'];
-const num=x=>x==null?'':Math.abs(x)<1e-10?'0':String(+x.toPrecision(7)),get=k=>t==='bar'?barValue(k):k.split('.').reduce((o,p)=>o[p],d);
+const num=x=>x==null?'':Math.abs(x)<1e-10?'0':String(+x.toPrecision(7)),get=k=>t==='bar'?barValue(k):t==='beam'?beamGet(k):k.split('.').reduce((o,p)=>o[p],d);
 let lastSpan;
 function put(k,v){
  if(t==='bar')return barPut(k,v);
+ if(t==='beam')return beamPut(k,v);
  if(k==='L'&&t==='beam'&&v>0){
   const end=d.L>0?d.L:lastSpan;
   if(end>0)for(let r of [...d.supports,...d.loads]){
@@ -801,8 +1398,11 @@ function loadBarExample(index){
  $('examples').value=String(index);
  editor();update()
 }
-$('examples').innerHTML='<option value="">Load Example</option>'+barExamples.map(([label],i)=>'<option value="'+i+'">'+label+'</option>').join('');
-$('examples').onchange=()=>{if($('examples').value!=='')loadBarExample(+$('examples').value)};
+function fillExamples(){
+ $('examples').innerHTML='<option value="">Load Example</option>'+(t==='beam'?beamExamples:barExamples).map(([label],i)=>'<option value="'+i+'">'+label+'</option>').join('')
+}
+fillExamples();
+$('examples').onchange=()=>{const v=$('examples').value;if(v!=='')(t==='beam'?loadBeamExample:loadBarExample)(+v)};
 
 const barSelect={
   left:axMethods,right:axMethods,
@@ -981,6 +1581,7 @@ function barPopup(k,r,focus){
 
 function question(){
  if(t==='bar')return barQuestion();
+ if(t==='beam')return beamQuestion();
  $('understood').hidden=true;
  let m=mark,s='',M=(k,i)=>f=>m(k+'.'+i+'.'+f);
  if(t==='beam')s='A beam of span L = '+m('L','m')+' has '+(d.EI!=null?'EI = '+m('EI','kN·m²'):'E = '+m('E','GPa'))+(d.I!=null?', I = '+m('I','mm⁴'):'')+(d.c!=null?', c = '+m('c','mm'):'')+'. '+d.supports.map((r,i)=>r.support+' at x = '+M('supports',i)('x')+' m.').join(' ');
@@ -996,6 +1597,7 @@ function editor(){
  function table(head,rows){return '<div class="scroll frame"><table><thead><tr>'+head.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>'}
  let s='<h2>'+icon('list')+'Input values</h2><div class="hint">'+icon('mouse')+'Hover over any blue value to edit it.</div>';
  if(t==='bar'){$('editor').innerHTML=s+barEditor(field,select,table);return}
+ if(t==='beam'){$('editor').innerHTML=s+beamEditor(field,select,table);return}
  let props=t==='beam'?[['L','Span','m'],...(d.EI!=null?[['EI','Flexural rigidity','kN·m²']]:[['E','Young’s modulus','GPa']]),['I','Second moment','mm⁴'],['c','Outer fibre','mm']]:[['E','Young’s modulus','GPa']];
  s+='<div class="block">'+table(['Property','Value','Unit'],props.map(([k,title,u])=>[title+' ('+k+')',field(k,title+' · '+u),u]))+'</div>';
  if(t==='beam')s+='<button class="link" data-switch="1">Use '+(d.EI!=null?'E and I':'EI')+'</button><div class="small">'+(d.EI!=null?'I and c are optional for stress.':'Add c to calculate stress.')+' Positions at the right end follow changes to the span.</div>';
@@ -1009,6 +1611,7 @@ function editor(){
 
 function parse(raw,t){
  if(t==='bar')return {d:parseAxialQuestion(raw),warnings:[]};
+ if(t==='beam')return {d:parseBeamQuestion(raw),warnings:[]};
  let s=raw.replace(/[²³⁴₀₁₂₃₄₅₆₇₈₉]/g,c=>'2340123456789'['²³⁴₀₁₂₃₄₅₆₇₈₉'.indexOf(c)]).replace(/[−–—]/g,'-').replace(/(\d),(?=\d{3}\b(?!\s*\)))/g,'$1').replace(/\^/g,'').replace(/\b(length|span|area|young['’]?s modulus|elastic modulus|modulus of elasticity|second moment of area|moment of inertia)\b/gi,x=>/length|span/i.test(x)?'L':/moment/i.test(x)?'I':/^area/i.test(x)?'A':'E');
  const N='([-+]?(?:\\d*\\.)?\\d+(?:e[+-]?\\d+)?)',U='(gpa|mpa|kpa|pa|kn\\s*[/·.* ]\\s*m2|n\\s*[/·.* ]\\s*mm2|kn\\s*[/·.* ]\\s*m\\b|n/mm\\b|n/m\\b|n[·.* ]m\\b|kn|n\\b|mm[24]?|cm[24]?|m[24]?\\b)?',all=re=>[...s.matchAll(new RegExp(re,'gi'))],clean=u=>(u||'').toLowerCase().replace(/[\s·.*]/g,''),dist=(x,u)=>+x*({mm:.001,cm:.01,m:1}[clean(u)]||1);
  s=s.replace(/\b([LAEI])\s+(?=[+-]?(?:\d*\.)?\d+\s*(?:GPa|MPa|mm|cm|m\b))/gi,'$1 = ')
@@ -1166,6 +1769,7 @@ function barDiagram(){
 }
 function draw(){
  if(t==='bar')return barDiagram();
+ if(t==='beam')return beamDiagram();
  $('drawing').className='';
  let s='',H=320,params=[],count=0;
  function chip(k,label,u=''){params.push('<span>'+label+' '+mark(k,u)+'</span>')}
@@ -1202,7 +1806,7 @@ function barTitles(){
    ...(d.method==='Penalty'?['Penalty constant','Modified stiffness matrix','Modified {F}']:['Elimination method']),
    'Nodal displacements','Support reactions','Element strains and stresses','Equilibrium check']
 }
-let cachedAxial=null;
+let cachedAxial=null,cachedBeam=null;
 let individualUnits={};
 const axialUnits={stress:'MPa',displacement:'mm',force:'kN'};
 const outputU=x=>axialUnits.displacement==='m'?x/1000:x;
@@ -1379,6 +1983,7 @@ function showBar(r,instant,redisplay=false){
 }
 function show(r,instant){
  if(t==='bar')return showBar(r,instant);
+ if(t==='beam')return showBeam(r,instant);
  tips=[];let {q,K,F,R,free,fixed,els,plots,EI,X}=r,a=t==='bar',b=t==='beam',tr=t==='truss',steps=Array(8).fill(''),kf=free.map(i=>free.map(j=>K[i][j])),ff=free.map(i=>F[i]),label=i=>(a?'u':b?(i%2?'θ':'v'):(i%2?'y':'x'))+(a?i+1:1+(i>>1)),unit=i=>b&&i%2?'rad':'mm',
  displacement=i=>fixed.includes(i)?'q_{'+(i+1)+'}=0\\quad\\text{(restrained)}':'q_{'+(i+1)+'}=\\frac{'+tex(F[i])+'-('+tex(K[i].reduce((s,k,j)=>s+(j===i?0:k*q[j]),0))+')}{'+tex(K[i][i])+'}='+tex(q[i]),
  force=e=>'N='+tex(e.k0)+'\\left('+e.v.map((v,j)=>'('+tex(v)+')('+tex(e.u[j])+')').join('+')+'\\right)='+tex(e.force)+'\\,N',
@@ -1522,6 +2127,7 @@ function hover(el,focus=false){
  clearTimeout(delay);let p=$('pop'),k=el.dataset.key,r=el.getBoundingClientRect();
  if(k&&$('edit')?.dataset.path===k){if(focus)$('edit').focus();return}
  if(k&&t==='bar'&&barPopup(k,r,focus))return;
+ if(k&&t==='beam'){beamPopup(k,r,focus);return}
  if(k){
  const input=t==='bar'&&el.closest('.unitField');
  const label=input?labels[k]:t==='bar'&&d.units?.[k]?labels[k].replace(/\([^()]*\)$/,()=> ' ('+convertInputs(d).choices(k)[0]+')'):labels[k];
@@ -1545,16 +2151,16 @@ document.addEventListener('focusin',e=>{if(e.target.matches('[data-tip]'))hover(
 function resetSolution(){
  $('requested').innerHTML="";
  cachedAxial=null;
- $('steps').className='waiting';$('steps').innerHTML=(t==='bar'?barTitles():titles).map((x,i)=>step(x,i)).join('');$('all').disabled=true;cancelAnimationFrame(anim);if(window.Plotly&&$('graph'))Plotly.purge('graph');$('results').innerHTML=''
+ $('steps').className='waiting';$('steps').innerHTML=(t==='bar'?barTitles():t==='beam'?beamTitles():titles).map((x,i)=>step(x,i)).join('');$('all').disabled=true;cancelAnimationFrame(anim);if(window.Plotly&&$('graph'))Plotly.purge('graph');$('results').innerHTML=''
 }
 function fail(msg){$('error').textContent=msg;resetSolution()}
 function update(instant=true){
  closePop();clearTimeout(timer);let id=++version;dirty=false;$('notice').textContent='';$('error').textContent='';question();
- try{solve(d,true);draw()}catch(e){if(t==='bar'){barDiagram();fail(e.message);return}$('model').textContent='Check inputs';$('params').innerHTML='';$('drawing').innerHTML='<div class="pad">Correct the highlighted input values to draw the model.</div>';fail(e.message);return}
+ try{if(t==='beam')beamInputs(d);else solve(d,true);draw()}catch(e){if(t==='bar'||t==='beam'){draw();fail(e.message);return}$('model').textContent='Check inputs';$('params').innerHTML='';$('drawing').innerHTML='<div class="pad">Correct the highlighted input values to draw the model.</div>';fail(e.message);return}
  if(!started){resetSolution();return}
  timer=setTimeout(()=>{
  try{
- const r=t==='bar'?runAxial(d,$('editor')):solve(d);
+ const r=t==='bar'?runAxial(d,$('editor')):t==='beam'?runBeam(d):solve(d);
  if(id===version){resetSolution();show(r,instant)}
  }catch(e){if(id===version)fail(e.message)}
  },instant?125:0)
@@ -1564,6 +2170,7 @@ $('editor').oninput=e=>{
  if(!k)return;
  const value=Number.isFinite(e.target.valueAsNumber)?e.target.valueAsNumber:null;
  put(k,t==='bar'?convertInputs(d).convert(k,value):value);
+ if(t==='beam')e.target.classList.toggle('missing',value==null);
  if(t==='bar'){e.target.classList.toggle('missing',value==null);if(k.endsWith('.E'))e.target.closest('td')?.querySelector('.assumed')?.remove()}
  if(t==='bar'&&k==='count'){
   const input=e.target;
@@ -1579,6 +2186,7 @@ $('editor').oninput=e=>{
 };
 $('editor').onchange=e=>{
  const key=e.target.dataset.unit;
+ if(t==='beam'&&key){changeBeamUnit(key,e.target.value);closePop();editor();update();return}
  if(t==='bar'&&key){
    changeBarUnit(key,e.target.value);refreshBarUnits();
    return
@@ -1587,6 +2195,7 @@ $('editor').onchange=e=>{
 };
 $('editor').onclick=e=>{
  let btn=e.target.closest('button');if(!btn)return;
+ if(t==='beam'){if(btn.hasAttribute('data-reset-units'))resetBeamUnits();else beamAddDel(btn.dataset);editor();update();return}
  if(btn.hasAttribute('data-reset-units')){
    for(const [key,u] of Object.entries(d.initialUnits))if(u&&key.split('.')[0]!=='total')d.units[key]=u;
    for(const key of Object.keys(d.units))if(!(key in d.initialUnits))delete d.units[key];
@@ -1602,18 +2211,19 @@ $('editor').onclick=e=>{
 function load(k,sample=false){
  if(d)states[t]={d,started,raw:dirty?$('question').innerText:null};
  t=k;let state=sample?null:states[k];d=state?.d||structuredClone(samples[k]);started=state?.started||false;
- $('examples').hidden=t!=='bar';$('sample').hidden=t==='bar';
+ const hasExamples=t==='bar'||t==='beam';$('examples').hidden=!hasExamples;$('sample').hidden=hasExamples;fillExamples();
  if(t==='bar'){if(!state){setBarModel(parseAxialQuestion(barExamples[0][1]));d.example=0} $('examples').value=d.example??''}
+ if(t==='beam'){if(!state){setBeamModel(parseBeamQuestion(beamExamples[0][1]));d.example=0} $('examples').value=d.example??''}
  document.querySelector('nav').innerHTML=Object.keys(names).map(a=>'<button data-tab="'+a+'" class="'+(t===a?'active':'')+'">'+icon(a)+names[a]+'</button>').join('');
  resetSolution();editor();update();if(state?.raw!=null){$('question').textContent=state.raw;pending()}
 }
 document.querySelector('nav').onclick=e=>{let k=e.target.closest('button')?.dataset.tab;if(k)load(k)};
 $('sample').onclick=()=>load(t,true);
-function pending(){if(t==='bar')$('understood').hidden=true;dirty=true;version++;$('notice').textContent='Extract values to apply the edited question.';resetSolution();closePop()}
+function pending(){if(t==='bar'||t==='beam')$('understood').hidden=true;dirty=true;version++;$('notice').textContent='Extract values to apply the edited question.';resetSolution();closePop()}
 $('question').oninput=pending;
 function extract(){
  if(!dirty){$('notice').textContent='Values are synchronized with the table.';return true}
- try{let result=parse($('question').innerText,t);if(t==='bar'){setBarModel(result.d);$('examples').value='';started=false}else d=result.d;editor();update();$('notice').textContent=['Review the extracted values below.',...result.warnings].join(' ');return true}
+ try{let result=parse($('question').innerText,t);if(t==='bar'){setBarModel(result.d);$('examples').value='';started=false}else if(t==='beam'){setBeamModel(result.d);$('examples').value='';started=false}else d=result.d;editor();update();$('notice').textContent=['Review the extracted values below.',...result.warnings].join(' ');return true}
  catch(e){fail(e.message);return false}
 }
 $('extract').onclick=extract;
@@ -1621,7 +2231,7 @@ $('start').onclick=()=>{if(dirty){if(!extract())return}started=true;update(false
 $('all').onclick=()=>{document.querySelectorAll('.fade').forEach(el=>el.classList.remove('fade'));$('all').disabled=true};
 const axialVerified=testAxial();
 $('runTests').onclick=()=>{
- const results=runAxialTests(),failed=results.filter(r=>!r.pass).length;
+ const results=runAllTests(),failed=results.filter(r=>!r.pass).length;
  const show=v=>typeof v==='number'?String(+v.toPrecision(10)):String(v);
  const esc=s=>show(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'})[c]);
  let group='',rows='';
@@ -1636,5 +2246,475 @@ $('runTests').onclick=()=>{
 };
 $('closeTests').onclick=()=>$('testReport').close();
 load('bar')
+</script>
+<script id="beamUI">
+'use strict';
+// Beam tab: display only. All numbers come from beamInputs() (unit conversion) and solveBeam().
+const beamVerified=testBeam(()=>{});
+const beamOut={defl:'mm',slope:'rad',force:'kN',moment:'kN·m'};
+const beamOutConv={defl:{mm:1000,m:1},slope:{rad:1,degree:180/Math.PI},force:{kN:1,N:1000},moment:{'kN·m':1,'N·mm':1e6}};
+const bo=(kind,v)=>v*beamOutConv[kind][beamOut[kind]];
+const beamSelect={support:['Fixed','Pin','Roller','None'],pdir:['Down','Up'],mdir:['Clockwise','Anticlockwise'],section:['E and I','EI given','E, b and h']};
+const sectionName={I:'E and I',EI:'EI given',bh:'E, b and h'};
+const assumedOrange='#af5405',beamRed='#c93131',dimInk='#195dbb';
+
+function setBeamModel(m){
+ d=m;d.units??={};d.fmt??={};
+ d.initial??={units:{...d.units},values:Object.fromEntries(Object.keys(d.units).map(k=>[k,beamRaw(d,k)])),fmt:{...d.fmt}};
+ cachedBeam=null
+}
+function loadBeamExample(i){
+ started=false;
+ const m=parseBeamQuestion(beamExamples[i][1]);m.example=i;
+ setBeamModel(m);$('examples').value=String(i);editor();update()
+}
+const udlOptions=()=>['Whole beam',...d.spans.map((_,i)=>'Span '+(i+1)),'Part of beam'];
+function beamGet(k){
+ const [a,b]=k.split('.');
+ if(a==='support')return d.supports[+b];
+ if(a==='pdir')return d.points[+b].up?'Up':'Down';
+ if(a==='mdir')return d.moments[+b].cw?'Clockwise':'Anticlockwise';
+ if(a==='udlspan'){const u=d.udls[+b];return 'from'in u?'Part of beam':u.span==='all'||u.span==null?'Whole beam':'Span '+(u.span+1)}
+ if(a==='section')return sectionName[d.section];
+ if(a==='node'||a==='element')return Number(b);
+ return beamRaw(d,k)
+}
+function beamPut(k,v){
+ const [a,b]=k.split('.');
+ if(a==='support'){d.supports[+b]=v;return}
+ if(a==='pdir'){d.points[+b].up=v==='Up';return}
+ if(a==='mdir'){const m=d.moments[+b];m.cw=v==='Clockwise';delete m.dirAssumed;return}
+ if(a==='udlspan'){
+   const u=d.udls[+b];delete u.from;delete u.to;delete u.span;
+   if(v==='Part of beam'){u.from=0;u.to=d.spans[0].L;d.units['udls.'+b+'.from']=d.units['udls.'+b+'.to']=d.units['spans.0.L']||'m'}
+   else u.span=v==='Whole beam'?'all':+v.split(' ')[1]-1;
+   return
+ }
+ if(a==='section'){
+   d.section=Object.keys(sectionName).find(s=>sectionName[s]===v);
+   const need=(key,unit)=>{if(beamRaw(d,key)===undefined)d[key]=null;d.units[key]??=unit};
+   if(d.section==='EI')need('EI','kN·m²');
+   else{need('E','GPa');if(d.section==='bh'){need('b','mm');need('h','mm')}else need('I','mm⁴')}
+   return
+ }
+ if(k==='E')d.assumedE=false;
+ delete d.fmt[k];
+ const p=k.split('.'),last=p.pop();p.reduce((o,m)=>o[m],d)[last]=v
+}
+const bShow=k=>{const v=beamRaw(d,k);return v==null?'?':beamNumber(v,d.fmt[k])+' '+(d.units[k]||'unit?')};
+const bMark=(k,text=bShow(k))=>'<mark data-key="'+k+'"'+(beamRaw(d,k)==null?' class="missingMark"':'')+'>'+text+'</mark>';
+const bChoice=(k,text)=>'<mark data-key="'+k+'">'+text+'</mark>';
+function bWhere(p,list,i){
+ if('x'in p)return 'x = '+bMark(list+'.'+i+'.x')+(p.fromRight?' from the right end':' from the left end');
+ if(p.at!=null)return 'node '+(p.at+1)+(p.at===d.spans.length&&d.supports.at(-1)==='None'?' (free end)':'');
+ if(p.mid!=null)return p.mid==='all'?'midspan':'the middle of span '+(p.mid+1);
+ return '<mark class="missingMark">position ?</mark>'
+}
+function beamQuestion(){
+ const N=d.spans.length;
+ const spans=d.spans.map((_,i)=>(N>1?'L'+beamSub(i+1):'L')+' = '+bMark('spans.'+i+'.L')).join(', ');
+ const supports=d.supports.map((s,j)=>'node '+(j+1)+' '+bChoice('support.'+j,s==='None'?'free':s.toLowerCase())).join(', ');
+ const loads=[
+   ...d.udls.map((u,i)=>'UDL w = '+bMark('udls.'+i+'.w')+' '+('from'in u?'from x = '+bMark('udls.'+i+'.from')+' to '+bMark('udls.'+i+'.to'):bChoice('udlspan.'+i,u.span==='all'||u.span==null?'over the whole beam':'on span '+(u.span+1)))+'.'),
+   ...d.points.map((p,i)=>'Point load P = '+bMark('points.'+i+'.P')+' acting '+bChoice('pdir.'+i,p.up?'up':'down')+' at '+bWhere(p,'points',i)+'.'),
+   ...d.moments.map((p,i)=>'Moment M = '+bMark('moments.'+i+'.M')+' '+bChoice('mdir.'+i,p.cw?'clockwise':'anticlockwise')+(p.dirAssumed?' <span class="assumed">(assumed)</span>':'')+' at '+bWhere(p,'moments',i)+'.')
+ ].join(' ');
+ const section=d.section==='EI'?'EI = '+bMark('EI'):'E = '+bMark('E')+(d.assumedE?' <span class="assumed">(assumed for '+d.material.toLowerCase()+')</span>':'')+', '+(d.section==='bh'?'b = '+bMark('b')+', h = '+bMark('h')+' (I = bh³/12)':'I = '+bMark('I'));
+ $('question').innerHTML='Beam with '+N+(N===1?' span':' spans')+': '+spans+'. Supports: '+supports+'. '+loads+' '+section+'. Find the deflections, slopes, reactions, shear force and bending moment.';
+ $('understood').hidden=false;
+ $('summaryText').innerHTML=beamSummary(d).replace(/&/g,'&amp;').replace(/</g,'&lt;').replaceAll('(assumed)','<span class="assumed">(assumed)</span>')
+}
+function beamUnitOptions(k,u){return (u?'':'<option value="" selected>unit?</option>')+beamChoices(k).map(v=>'<option '+(v===u?'selected':'')+'>'+v+'</option>').join('')}
+function beamEditor(field,select,table){
+ const measure=(k,name)=>{
+   const u=d.units[k]||'',v=beamRaw(d,k);
+   labels[k]=name+' ('+(u||'unit?')+')';
+   return '<span class="unitField"><input type="number" step="any" aria-label="'+name+'" data-key="'+k+'" value="'+(v==null?'':+v.toPrecision(12))+'" class="'+(v==null?'missing':'')+'"><select class="'+(u?'':'unsure')+'" data-unit="'+k+'" aria-label="'+name+' unit">'+beamUnitOptions(k,u)+'</select></span>'
+ };
+ const del=(list,i)=>'<button class="del" aria-label="Remove" data-bdel="'+list+'.'+i+'">×</button>';
+ Object.assign(labels,{section:'Section input'});
+ d.supports.forEach((_,j)=>labels['support.'+j]='Support at node '+(j+1));
+ const spans=d.spans.map((_,i)=>[i+1,measure('spans.'+i+'.L','Span '+(i+1)+' · length'),d.spans.length>1?del('spans',i):'']);
+ const supports=d.supports.map((_,j)=>['Node '+(j+1),select('support.'+j,beamSelect.support)]);
+ const section=[['Input',select('section',beamSelect.section)],
+   ...(d.section==='EI'?[['EI',measure('EI','Flexural rigidity EI')]]:[
+     ['E',measure('E','Young’s modulus E')+(d.assumedE?'<small class="assumed">assumed for '+d.material.toLowerCase()+', edit if different</small>':'')],
+     ...(d.section==='bh'?[['b',measure('b','Width b')],['h',measure('h','Depth h')]]:[['I',measure('I','Second moment of area I')]])])];
+ const udls=d.udls.map((u,i)=>{
+   labels['udlspan.'+i]='UDL '+(i+1)+' · loaded length';
+   return [measure('udls.'+i+'.w','UDL '+(i+1)+' · intensity w (down)'),select('udlspan.'+i,udlOptions())+('from'in u?'<small>from</small>'+measure('udls.'+i+'.from','UDL '+(i+1)+' · start x')+'<small>to</small>'+measure('udls.'+i+'.to','UDL '+(i+1)+' · end x'):''),del('udls',i)]
+ });
+ const where=(p,list,i)=>'x'in p?measure(list+'.'+i+'.x',(list==='points'?'Point load ':'Moment ')+(i+1)+' · x from left'):'<small>'+bWhere(p,list,i).replace(/<[^>]+>/g,'')+'</small> <button class="link" data-bx="'+list+'.'+i+'">set x</button>';
+ const points=d.points.map((p,i)=>{labels['pdir.'+i]='Point load direction';return [measure('points.'+i+'.P','Point load '+(i+1)+' · P'),select('pdir.'+i,beamSelect.pdir),where(p,'points',i),del('points',i)]});
+ const moments=d.moments.map((p,i)=>{labels['mdir.'+i]='Moment direction';return [measure('moments.'+i+'.M','Moment '+(i+1)+' · M'),select('mdir.'+i,beamSelect.mdir),where(p,'moments',i),del('moments',i)]});
+ return '<div class="barInputs"><button class="link" data-reset-units>↺ Reset to question units</button>'+
+  '<div class="block"><div class="row"><h3>Spans</h3><button class="link" data-badd="spans">＋ Add span</button></div>'+table(['#','Length L',''],spans)+'</div>'+
+  '<div class="block"><h3>Supports</h3>'+table(['Node','Support'],supports)+'</div>'+
+  '<div class="block"><h3>Section and material</h3>'+table(['','Value'],section)+'</div>'+
+  '<div class="block"><div class="row"><h3>UDLs</h3><button class="link" data-badd="udls">＋ Add UDL</button></div>'+(udls.length?table(['w','Loaded length',''],udls):'')+'</div>'+
+  '<div class="block"><div class="row"><h3>Point loads</h3><button class="link" data-badd="points">＋ Add point load</button></div>'+(points.length?table(['P','Direction','Position',''],points):'')+'</div>'+
+  '<div class="block"><div class="row"><h3>Moments</h3><button class="link" data-badd="moments">＋ Add moment</button></div>'+(moments.length?table(['M','Direction','Position',''],moments):'')+'</div>'+
+  '<p class="small">UDLs and point loads act downward unless set to up. Moments: anticlockwise is positive.</p></div>'
+}
+// Rename the keys that follow a removed row, so units stay with their values.
+function beamShiftKeys(list,i){
+ for(const store of [d.units,d.fmt]){
+   const moved={};
+   for(const [k,v] of Object.entries(store)){
+     const m=k.match(new RegExp('^'+list+'\\.(\\d+)\\.(.+)$'));
+     if(!m){moved[k]=v;continue}
+     const j=+m[1];if(j===i)continue;
+     moved[(j>i?list+'.'+(j-1):list+'.'+j)+'.'+m[2]]=v
+   }
+   for(const k of Object.keys(store))delete store[k];Object.assign(store,moved)
+ }
+}
+function beamAddDel({badd,bdel,bx}){
+ if(badd==='spans'){
+   const i=d.spans.length,last=d.spans.at(-1);
+   d.spans.push({L:last.L});d.units['spans.'+i+'.L']=d.units['spans.'+(i-1)+'.L'];
+   if(d.supports.at(-1)==='None')d.supports.splice(-1,0,'Roller');else d.supports.push('Roller')
+ }
+ if(badd==='udls'){const i=d.udls.length;d.udls.push({w:null,span:'all'});d.units['udls.'+i+'.w']='kN/m'}
+ if(badd==='points'){const i=d.points.length;d.points.push({P:null,up:false,x:null});d.units['points.'+i+'.P']='kN';d.units['points.'+i+'.x']=d.units['spans.0.L']||'m'}
+ if(badd==='moments'){const i=d.moments.length;d.moments.push({M:null,cw:true,x:null});d.units['moments.'+i+'.M']='kN·m';d.units['moments.'+i+'.x']=d.units['spans.0.L']||'m'}
+ if(bdel){
+   const [list,i]=bdel.split('.');
+   d[list].splice(+i,1);beamShiftKeys(list,+i);
+   if(list==='spans'){d.supports.splice(+i+1,1);for(const u of d.udls)if(typeof u.span==='number'&&u.span>=d.spans.length)u.span=d.spans.length-1}
+ }
+ if(bx){
+   const [list,i]=bx.split('.'),p=d[list][+i];
+   delete p.at;delete p.mid;p.x=null;d.units[list+'.'+i+'.x']=d.units['spans.0.L']||'m'
+ }
+}
+function changeBeamUnit(k,u){
+ const old=d.units[k],v=beamRaw(d,k);
+ if(old&&u&&v!=null&&old!==u)beamPut(k,+beamFromBase(k,beamToBase(k,v,old),u).toPrecision(12));
+ d.units[k]=u;delete d.fmt[k]
+}
+function resetBeamUnits(){
+ for(const [k,u] of Object.entries(d.initial.units)){
+   const now=beamRaw(d,k),first=d.initial.values[k];
+   if(now==null||!u||d.units[k]===u)continue;
+   const same=first!=null&&Math.abs(beamToBase(k,now,d.units[k])-beamToBase(k,first,u))<=1e-12*Math.abs(beamToBase(k,first,u));
+   if(same){const p=k.split('.'),last=p.pop();p.reduce((o,m)=>o[m],d)[last]=first;d.units[k]=u;if(d.initial.fmt[k])d.fmt[k]=d.initial.fmt[k]}
+   else changeBeamUnit(k,u)
+ }
+}
+function beamPopup(k,r,focus){
+ const [a,b]=k.split('.');
+ const options=beamSelect[a]||(a==='udlspan'?udlOptions():null);
+ let title=labels[k]||k,html;
+ if(options)html='<select id="edit" data-path="'+k+'">'+options.map(o=>'<option '+(beamGet(k)===o?'selected':'')+'>'+o+'</option>').join('')+'</select>';
+ else if(beamField(k)){
+   const v=beamRaw(d,k),u=d.units[k]||'';
+   title=labels[k]||'Edit value';
+   html='<input id="edit" type="number" step="any" data-path="'+k+'" value="'+(v==null?'':+v.toPrecision(12))+'"><select id="editUnit">'+beamUnitOptions(k,u)+'</select>'
+ }else{
+   let info='';
+   try{const inp=beamInputs(d);if(a==='node')info='x = '+num(inp.nodes[b-1])+' m';else{const L=inp.nodes[b]-inp.nodes[b-1];info='L = '+num(L)+' m · EI = '+num(inp.EI)+' kN·m² · w = '+num(inp.elements[b-1].w)+' kN/m'}}catch{info='Enter the missing values first.'}
+   popup(r.left,r.bottom,'<strong>'+(a==='node'?'Node '+b:'Element '+b)+'</strong><div>'+info+'</div>');return
+ }
+ popup(r.left,r.bottom,'<strong>'+title+'</strong><div class="barPop">'+html+'<button id="apply" class="primary">Apply</button></div>');
+ const edit=$('edit'),unit=$('editUnit');
+ let typed=false,previous=unit?.value;
+ if(unit){
+   edit.oninput=()=>typed=true;
+   unit.onchange=()=>{
+     if(previous&&unit.value&&edit.value!==''){
+       const base=beamToBase(k,edit.valueAsNumber,previous);
+       edit.value=String(+beamFromBase(k,base,unit.value).toPrecision(12))
+     }
+     previous=unit.value
+   }
+ }
+ $('apply').onclick=()=>{
+   if(options)beamPut(k,edit.value);
+   else{
+     const u=unit.value,old=d.units[k]||'';
+     if(!typed&&old&&u!==old&&beamRaw(d,k)!=null)changeBeamUnit(k,u);
+     else{d.units[k]=u;beamPut(k,edit.value===''||!Number.isFinite(edit.valueAsNumber)?null:edit.valueAsNumber)}
+   }
+   closePop();editor();update()
+ };
+ $('pop').querySelector('.barPop').onkeydown=e=>{if(e.key==='Enter')$('apply').click();if(e.key==='Escape')closePop()};
+ if(focus)edit.focus()
+}
+function beamTitles(){return ['Given data and unit conversion','EI/L³ for each element','Element stiffness matrices','Global stiffness matrix [K]','Equivalent load vector for each element','Global load vector {F}','Boundary conditions','Reduced matrix','Solution','Reactions {R} = [K]{Q} − {F}','Element end forces {f} = [k]{q} − {f_eq}','Equilibrium check']}
+
+// Textbook diagram.
+function beamDiagram(){
+ const N=d.spans.length;
+ let inp=null;try{inp=beamInputs(d)}catch{}
+ const Ls=d.spans.map((s,i)=>beamToBase('spans.'+i+'.L',s.L,d.units['spans.'+i+'.L']));
+ const known=Ls.every(v=>v>0);
+ const spanX=[0];(known?Ls:Ls.map(()=>1)).forEach((v,i)=>spanX.push(spanX[i]+v));
+ const total=spanX.at(-1),x0=110,len=690,W=960,sx=x=>x0+len*x/total;
+ const posOf=(p,list,i)=>{
+   if('x'in p){if(!known)return null;const x=beamToBase(list+'.'+i+'.x',p.x,d.units[list+'.'+i+'.x']);return x==null?null:p.fromRight?total-x:x}
+   if(p.at!=null)return spanX[p.at];
+   if(p.mid!=null)return p.mid==='all'?total/2:(spanX[p.mid]+spanX[p.mid+1])/2;
+   return null
+ };
+ const udlRange=(u,i)=>'from'in u?(known?[beamToBase('udls.'+i+'.from',u.from,d.units['udls.'+i+'.from']),beamToBase('udls.'+i+'.to',u.to,d.units['udls.'+i+'.to'])]:[0,total]):u.span==='all'||u.span==null?[0,total]:[spanX[u.span],spanX[u.span+1]];
+ const wBase=d.udls.map((u,i)=>Math.abs(beamToBase('udls.'+i+'.w',u.w,d.units['udls.'+i+'.w'])||0));
+ const maxW=Math.max(1e-12,...wBase);
+ // Stack overlapping UDL blocks.
+ const blocks=[];
+ d.udls.forEach((u,i)=>{
+   const [a,b]=udlRange(u,i).map(v=>v??0),h=wBase[i]?22+48*wBase[i]/maxW:34;
+   const below=blocks.filter(o=>o.a<b-1e-9&&a<o.b-1e-9).reduce((m,o)=>Math.max(m,o.lift+o.h+22),0);
+   blocks.push({i,a,b,h,lift:below})
+ });
+ const stack=Math.max(0,...blocks.map(o=>o.lift+o.h+26));
+ const loadTop=Math.max(stack,d.points.some(p=>!p.up)?118:0,d.moments.length?78:0);
+ const by=104+loadTop,H=by+186;
+ let s='<defs>'+hatching('bhatch')+
+  '<marker id="bLoad" viewBox="0 0 12 10" markerWidth="5" markerHeight="5" refX="11" refY="5" orient="auto"><path d="M0 0L12 5L0 10Z" fill="'+beamRed+'"/></marker>'+
+  '<marker id="bUdl" viewBox="0 0 12 10" markerWidth="4" markerHeight="4" refX="11" refY="5" orient="auto"><path d="M0 0L12 5L0 10Z" fill="'+beamRed+'"/></marker>'+
+  '<marker id="bDim" viewBox="0 0 12 8" markerWidth="9" markerHeight="7" refX="12" refY="4" orient="auto-start-reverse"><path d="M0 0L12 4L0 8Z" fill="'+dimInk+'"/></marker></defs>';
+ const label=(x,y,key,str,color=graphite,size=16)=>{
+   const w=Math.max(40,str.length*size*.58+12);
+   return '<g data-key="'+key+'">'+rect(x-w/2,y-13,w,26,'transparent','none',4)+txt(x,y,str,size,color)+'</g>'
+ };
+ const valColor=(k,c=graphite)=>beamRaw(d,k)==null?missingRed:c;
+ // UDL blocks: arrow height grows with intensity.
+ for(const o of blocks){
+   const x1=sx(o.a),x2=sx(o.b),bottom=by-9-o.lift,top=bottom-o.h,k='udls.'+o.i+'.w';
+   const count=Math.max(2,Math.round((x2-x1)/26));
+   s+='<g data-key="udlspan.'+o.i+'">'+line(x1,top,x2,top,beamRed,2.2);
+   for(let j=0;j<=count;j++){const x=x1+(x2-x1)*j/count;s+=line(x,top,x,bottom,beamRed,1.6,'marker-end="url(#bUdl)"')}
+   s+='</g>'+label((x1+x2)/2,top-14,k,(d.udls[o.i].w==null?'w = ?':bShow(k)),valColor(k,beamRed),16)
+ }
+ // Beam.
+ s+=rect(x0,by-7,len,14,'#d9e2ec',graphite,2);
+ // Supports.
+ d.supports.forEach((type,j)=>{
+   const X=sx(spanX[j]);let g='';
+   if(type==='Fixed'){
+     if(j===0)g=steelWall(X,by,1,'bhatch',104);
+     else if(j===N)g=steelWall(X,by,-1,'bhatch',104);
+     else g=rect(X-24,by+7,48,16,'url(#bhatch)')+line(X-24,by+7,X+24,by+7,graphite,4)
+   }
+   if(type==='Pin')g='<path d="M'+X+' '+(by+7)+'L'+(X-17)+' '+(by+36)+'H'+(X+17)+'Z" fill="white" stroke="'+graphite+'" stroke-width="2"/>'+circle(X,by+7,3.5,graphite,graphite)+rect(X-27,by+36,54,10,'url(#bhatch)')+line(X-27,by+36,X+27,by+36,graphite,2);
+   if(type==='Roller')g='<path d="M'+X+' '+(by+7)+'L'+(X-16)+' '+(by+30)+'H'+(X+16)+'Z" fill="white" stroke="'+graphite+'" stroke-width="2"/>'+circle(X-8,by+35,5,'white',graphite)+circle(X+8,by+35,5,'white',graphite)+line(X-27,by+41,X+27,by+41,graphite,2)+rect(X-27,by+41,54,9,'url(#bhatch)');
+   s+='<g data-key="support.'+j+'">'+rect(X-30,by-4,60,58,'transparent')+g+'</g>'
+ });
+ // Point loads and moments.
+ d.points.forEach((p,i)=>{
+   const x=posOf(p,'points',i),X=x==null?x0+len/2:sx(x),k='points.'+i+'.P';
+   const top=by-9-Math.max(stack,0)-74,dir=p.up?-1:1;
+   s+='<g data-key="pdir.'+i+'">'+(p.up?line(X,by+64,X,by+10,beamRed,4,'marker-end="url(#bLoad)"'):line(X,top,X,by-9,beamRed,4,'marker-end="url(#bLoad)"'))+'</g>';
+   const ly=p.up?by+78:top-16;
+   s+=label(X,ly,k,'P = '+(p.P==null?'?':bShow(k)),valColor(k,beamRed),17);
+   if('x'in p)s+=label(X,ly+(dir>0?-22:22),'points.'+i+'.x','x = '+bShow('points.'+i+'.x'),valColor('points.'+i+'.x',dimInk),14);
+   else if(x==null)s+=txt(X,ly-22,'position ?',14,missingRed)
+ });
+ d.moments.forEach((m,i)=>{
+   const x=posOf(m,'moments',i),X=x==null?x0+len/2:sx(x),k='moments.'+i+'.M',r=27;
+   const path=m.cw?'M'+(X-r)+' '+(by-4)+'A'+r+' '+r+' 0 1 1 '+(X+r)+' '+(by-4):'M'+(X+r)+' '+(by-4)+'A'+r+' '+r+' 0 1 0 '+(X-r)+' '+(by-4);
+   s+='<g data-key="mdir.'+i+'"><path d="'+path+'" fill="none" stroke="'+beamRed+'" stroke-width="3" marker-end="url(#bLoad)"/></g>';
+   s+=label(X,by-r-22,k,'M = '+(m.M==null?'?':bShow(k))+(m.cw?' ↻':' ↺'),valColor(k,beamRed),16);
+   if('x'in m)s+=label(X,by-r-44,'moments.'+i+'.x','x = '+bShow('moments.'+i+'.x'),valColor('moments.'+i+'.x',dimInk),14)
+ });
+ // FE nodes and elements.
+ const nodes=inp?inp.nodes:spanX;
+ nodes.forEach((x,i)=>{
+   const X=sx(inp&&!known?x:x);
+   s+='<g data-key="node.'+(i+1)+'">'+circle(X,by,4,graphite,graphite)+rect(X+3,by-31,20,20,'white','none',3)+txt(X+13,by-21,i+1,15,graphite)+'</g>'
+ });
+ nodes.slice(1).forEach((x,i)=>{
+   const X=(sx(nodes[i])+sx(x))/2;
+   s+='<g data-key="element.'+(i+1)+'">'+circle(X,by+30,13,'white',graphite)+txt(X,by+30,i+1,14,graphite)+'</g>'
+ });
+ // Dimension lines: each span, then the total.
+ const dim=(a,b,y)=>line(a,y,b,y,dimInk,1.4,'marker-start="url(#bDim)" marker-end="url(#bDim)"');
+ const tick=(x,a,b)=>line(x,a,x,b,'#7593b9',1.1);
+ spanX.forEach((x,j)=>s+=tick(sx(x),by+52,j===0||j===N?by+150:by+104));
+ d.spans.forEach((_,i)=>{const a=sx(spanX[i]),b=sx(spanX[i+1]),k='spans.'+i+'.L';s+=dim(a,b,by+96)+label((a+b)/2,by+80,k,(N>1?'L'+beamSub(i+1)+' = ':'L = ')+bShow(k),valColor(k,dimInk),16)});
+ const u0=d.units['spans.0.L']||'m',sameUnit=d.spans.every((_,i)=>d.units['spans.'+i+'.L']===u0);
+ const totalText=known?num(beamFromBase('spans.0.L',total,sameUnit?u0:'m'))+' '+(sameUnit?u0:'m'):'Total length ?';
+ s+=dim(sx(0),sx(total),by+142)+txt(sx(total/2),by+128,totalText,17,dimInk);
+ // E and I box.
+ const lines=d.section==='EI'?[['EI','EI = '+bShow('EI')]]:[['E','E = '+bShow('E')+(d.assumedE?' (assumed)':'')],...(d.section==='bh'?[['b','b = '+bShow('b')],['h','h = '+bShow('h')]]:[['I','I = '+bShow('I')]])];
+ s+=rect(W-238,10,226,24+lines.length*24+(d.material?20:0),'#f8fafc','#c6cfd9',7);
+ if(d.material)s+=txt(W-125,26,d.material,14,graphite);
+ lines.forEach(([k,str],i)=>s+=label(W-125,(d.material?48:30)+i*24,k,str,k==='E'&&d.assumedE?assumedOrange:valColor(k),15));
+ $('drawing').className='textbook';
+ $('drawing').innerHTML='<svg role="img" aria-label="Beam, supports, loads and dimensions" viewBox="0 0 '+W+' '+H+'" style="min-width:'+Math.round(W*.68)+'px">'+s+'</svg>';
+ $('model').innerHTML='<span class="verifiedAxial'+(beamVerified?'':' fail')+'">'+(beamVerified?'Beam solver verified ✔':'Beam verification failed ✘')+'</span> '+N+(N===1?' span':' spans')+(inp?' · '+inp.nodes.length+' FE nodes':'');
+ $('params').innerHTML='<span>Elimination method</span>'+(!known?'<small>Schematic · lengths incomplete</small>':'')+(inp&&inp.nodes.length>N+1?'<small>Nodes added at load positions</small>':'')
+}
+
+// Steps, results, graphs and animation.
+function showBeam(r,instant,redisplay=false){
+ cachedBeam=r;tips=[];
+ const T=String.raw,inp=r.input,steps=r.steps,n=r.Q.length/2;
+ const fx=(x,p=6)=>{
+   if(!Number.isFinite(x))return '?';
+   if(Math.abs(x)<1e-11)return '0';
+   const a=Math.abs(x);
+   if(a>=1e6||a<1e-3){const [m,e]=x.toExponential(p-1).split('e');return String(+m)+'\\times10^{'+(+e)+'}'}
+   return String(+x.toPrecision(p))
+ };
+ const sci=v=>{if(v===0)return '0';const a=Math.abs(v);if(a>=1e4||a<1e-2){const [m,e]=v.toExponential(8).split('e');return String(+(+m).toPrecision(9))+'×10'+beamSup(+e)}return String(+v.toPrecision(10))};
+ const dof=i=>(i%2?'\\theta_{':'v_{')+(Math.floor(i/2)+1)+'}';
+ const col=a=>'\\begin{Bmatrix}'+a.join('\\\\')+'\\end{Bmatrix}';
+ const mat=m=>'\\begin{bmatrix}'+m.map(row=>row.map(v=>fx(v)).join('&')).join('\\\\')+'\\end{bmatrix}';
+ const cs=r.els.map(e=>e.c),common=cs.every(c=>Math.abs(c-cs[0])<=1e-12*cs[0])?cs[0]:null;
+ const labelled=(m,ids,scale=1)=>'\\begin{array}{c|'+'r'.repeat(ids.length)+'}&'+ids.map(dof).join('&')+'\\\\\\hline '+m.map((row,i)=>dof(ids[i])+'&'+row.map(v=>fx(v/scale)).join('&')).join('\\\\')+'\\end{array}';
+ const all=[...Array(2*n).keys()];
+ // 1. Given data and unit conversion.
+ const conv=[];
+ const line1=(k,name,baseVal,baseUnit)=>{if(d.units[k]!==baseUnit)conv.push(name+' = '+bShow(k)+' = '+sci(baseVal)+' '+baseUnit)};
+ d.spans.forEach((_,i)=>line1('spans.'+i+'.L','L'+beamSub(i+1),inp.L[i],'m'));
+ if(d.section==='EI')line1('EI','EI',inp.EI,'kN·m²');
+ else{
+   conv.push('E = '+bShow('E')+(d.assumedE?' (assumed)':'')+(d.units.E==='N/mm²'||d.units.E==='MPa'?'':' = '+sci(inp.E/1e3)+' N/mm²')+' = '+sci(inp.E)+' kN/m²');
+   if(d.section==='bh'){
+     line1('b','b',beamToBase('b',d.b,d.units.b),'m');line1('h','h',beamToBase('h',d.h,d.units.h),'m');
+     conv.push('I = bh³/12 = '+sci(inp.I)+' m⁴')
+   }else conv.push('I = '+bShow('I')+(d.units.I==='m⁴'?'':' = '+sci(inp.I)+' m⁴'));
+   conv.push('EI = '+sci(inp.E)+' × '+sci(inp.I)+' = '+sci(inp.EI)+' kN·m²')
+ }
+ d.udls.forEach((u,i)=>{line1('udls.'+i+'.w','w'+beamSub(i+1),inp.udls[i].w,'kN/m');if('from'in u){line1('udls.'+i+'.from','start',inp.udls[i].a,'m');line1('udls.'+i+'.to','end',inp.udls[i].b,'m')}});
+ d.points.forEach((p,i)=>{line1('points.'+i+'.P','P'+beamSub(i+1),Math.abs(inp.points[i].F),'kN');if('x'in p)line1('points.'+i+'.x','x of P'+beamSub(i+1),beamToBase('x',p.x,d.units['points.'+i+'.x']),'m')});
+ d.moments.forEach((p,i)=>{line1('moments.'+i+'.M','M'+beamSub(i+1),Math.abs(inp.moments[i].M),'kN·m');if('x'in p)line1('moments.'+i+'.x','x of M'+beamSub(i+1),beamToBase('x',p.x,d.units['moments.'+i+'.x']),'m')});
+ const added=inp.nodes.filter(x=>!inp.spanX.some(v=>Math.abs(v-x)<=1e-9*inp.total));
+ const given='<div class="given">'+beamSummary(d).split(' | ').join('<br>').replaceAll('(assumed)','<span class="assumed">(assumed)</span>')+'</div>'+
+   '<p class="small">Units used in the solution: kN, m, kN·m, kN/m², m⁴, rad. Upward force and anticlockwise moment are positive.</p>'+
+   '<p id="beamConversions">'+conv.join('<br>')+'</p>'+
+   '<p>FE nodes at x = '+inp.nodes.map(x=>num(x)).join(', ')+' m'+(added.length?' (node'+(added.length>1?'s':'')+' added at x = '+added.map(num).join(', ')+' m for the loads)':'')+'.</p>';
+ const body={
+  given:()=>given,
+  EIL3:()=>r.els.map(e=>eq(T`\left(\frac{EI}{L^3}\right)_{${e.e}}=\frac{${d.section==='EI'?fx(e.EI):fx(e.E)+'\times'+fx(e.I)}}{${fx(e.L)}^3}=${fx(e.c)}\ \mathrm{kN/m}`)).join(''),
+  k:()=>eq(T`[k]^{(e)}=\frac{EI}{l^3}\begin{bmatrix}12&6l&-12&6l\\6l&4l^2&-6l&2l^2\\-12&-6l&12&-6l\\6l&2l^2&-6l&4l^2\end{bmatrix}`)+
+    r.els.map(e=>eq(T`[k]^{(${e.e})}=${fx(e.c)}\times`+labelled(e.base,e.dofs))).join(''),
+  K:()=>eq(T`[K]=`+(common?fx(common)+'\\times':'')+labelled(r.K,all,common||1)+(common?'':'\\ \\mathrm{kN/m}')),
+  feq:()=>eq(T`\{F\}^{(e)}=\begin{Bmatrix}p_0l/2\\p_0l^2/12\\p_0l/2\\-p_0l^2/12\end{Bmatrix}`)+
+    r.els.map(e=>eq(T`\{F\}^{(${e.e})}:\ p_0=${fx(e.w)},\ l=${fx(e.L)}\ \Rightarrow\ `+col(e.feq.map(v=>fx(v)))+'='+col(e.dofs.map(dof)))).join(''),
+  F:()=>{
+    const parts=all.map(()=>[]);
+    for(const e of r.els)e.dofs.forEach((g,i)=>{if(e.feq[i])parts[g].push(e.feq[i])});
+    const nodal=steps[5].Fnodal;all.forEach(i=>{if(nodal[i])parts[i].push(nodal[i])});
+    const sum=p=>p.length?p.map((v,j)=>(j&&v>=0?'+':'')+fx(v)).join(''):'0';
+    return eq(T`\{F\}=`+col(parts.map(sum))+'='+col(r.F.map(v=>fx(v)))+T`\quad\begin{matrix}\scriptsize\text{kN}\\\scriptsize\text{kN·m}\end{matrix}`)+
+      (nodal.some(Boolean)?'<p class="small">Point loads and moments are added at their nodes (down and clockwise are negative).</p>':'')
+  },
+  bc:()=>{
+    const known=steps[6].known,vals=steps[6].values,hit=i=>known.includes(i);
+    const strike=(v,i,j)=>hit(i)||hit(j)?'\\color{#9aa6b5}{\\cancel{'+fx(v)+'}}':fx(v);
+    return eq(known.map(i=>dof(i)+'='+fx(vals[i])).join(',\\quad '))+
+      '<p>Rows and columns of the known DOFs are struck out.</p>'+
+      eq((common?fx(common):'')+'\\begin{bmatrix}'+r.K.map((row,i)=>row.map((v,j)=>strike(v/(common||1),i,j)).join('&')).join('\\\\')+'\\end{bmatrix}'+
+        col(all.map(i=>hit(i)?'\\color{#9aa6b5}{\\cancel{'+dof(i)+'}}':dof(i)))+'='+col(all.map(i=>hit(i)?'\\color{#9aa6b5}{\\cancel{'+fx(r.F[i])+'}}':fx(r.F[i]))))
+  },
+  reduced:()=>{
+    const free=steps[7].free;
+    if(!free.length)return '<p>All DOFs are known.</p>';
+    return eq((common?fx(common):'')+mat(steps[7].Kr.map(row=>row.map(v=>v/(common||1))))+col(free.map(dof))+'='+col(steps[7].Fr.map(v=>fx(v))))
+  },
+  Q:()=>{
+    const free=steps[8].free;
+    let note='';
+    if(d.example===0)note='<p class="barCallout">Notebook check: θ₂ = −0.0238 rad in the notes is a copying slip. The reduced system gives θ₂ = −0.022857 rad (equilibrium ✔ with R₁ + R₂ + R₃ = 144 kN).</p>';
+    return '<p>Gaussian elimination with partial pivoting:</p>'+eq('\\boxed{'+free.map(i=>dof(i)+'='+fx(r.Q[i])+(i%2?'\\ \\mathrm{rad}':'\\ \\mathrm{m}')).join(',\\quad ')+'}')+
+      eq(T`\{Q\}=`+col(all.map(i=>fx(r.Q[i])))+'\\quad'+col(all.map(i=>dof(i))))+note
+  },
+  R:()=>{
+    const known=steps[9].known;
+    return eq(T`\{R\}=[K]\{Q\}-\{F\}`)+eq(known.map(i=>(i%2?'M_{':'R_{')+(Math.floor(i/2)+1)+'}='+fx(r.reactions[i])+(i%2?'\\ \\mathrm{kN\\cdot m}':'\\ \\mathrm{kN}')).join(',\\quad '))+
+      '<p class="small">Positive R acts upward, positive M anticlockwise.</p>'
+  },
+  end:()=>steps[10].endForces.map(f=>{
+    const e=r.els[f.element-1];
+    return eq(T`\{f\}^{(${f.element})}=[k]^{(${f.element})}\{q\}^{(${f.element})}-\{f_{eq}\}^{(${f.element})}=`+col(f.q.map(v=>fx(v)))+'\\to'+col(f.f.map(v=>fx(v)))+'='+col(['V_{'+(e.i+1)+'}','M_{'+(e.i+1)+'}','V_{'+(e.j+1)+'}','M_{'+(e.j+1)+'}']))
+  }).join('')+'<p class="small">Bending moment inside each element: M(x) = −f₂ + f₁x + wx²/2 (sagging positive).</p>',
+  eq:()=>{const q=steps[11];return eq(T`\sum F_y=\sum R+\sum\text{loads}=${fx(q.sumR)}+(${fx(q.totalLoad)})=${fx(q.residual)}\ \mathrm{kN}`)+
+    '<p class="barCallout '+(q.ok?'':'bad')+'">'+(q.ok?'ΣFy ≈ 0 ✔ Equilibrium satisfied.':'✘ Equilibrium error is too large.')+'</p>'}
+ };
+ $('steps').className='';
+ $('steps').innerHTML=steps.map((st,i)=>step(st.title,i,body[st.kind](),instant)).join('');
+ $('all').disabled=instant;
+ // Results.
+ const fmt=(kind,v,p=5)=>{const x=bo(kind,v);return Math.abs(x)<1e-12?'0':Math.abs(x)<1e-3||Math.abs(x)>=1e7?x.toExponential(3):String(+x.toPrecision(p))};
+ const U=beamOut,sub=beamSub;
+ const slopes=[...Array(n).keys()].map(j=>'θ'+sub(j+1)+' = '+fmt('slope',r.Q[2*j+1])+' '+U.slope);
+ const defls=[...Array(n).keys()].map(j=>'v'+sub(j+1)+' = '+fmt('defl',r.Q[2*j])+' '+U.defl);
+ const reac=r.known.map(i=>(i%2?'M':'R')+sub(Math.floor(i/2)+1)+' = '+fmt(i%2?'moment':'force',r.reactions[i])+' '+(i%2?U.moment:U.force));
+ const asked=k=>d.wants?.includes(k)?'asked':'';
+ $('requested').innerHTML='<div class="'+asked('deflection')+'">'+defls.join(' &nbsp; ')+'</div><div class="'+asked('slope')+'">'+slopes.join(' &nbsp; ')+'</div><div class="'+asked('reaction')+'">'+reac.join(' &nbsp; ')+'</div>';
+ const sel=(k,opts,name)=>'<label>'+name+' <select data-beamout="'+k+'">'+opts.map(o=>'<option '+(U[k]===o?'selected':'')+'>'+o+'</option>').join('')+'</select></label>';
+ const card=(title,val,cls='')=>'<div class="'+cls+'">'+title+'<strong>'+val+'</strong></div>';
+ $('results').innerHTML='<div class="displayUnits">'+sel('defl',['mm','m'],'Deflection')+sel('slope',['rad','degree'],'Slope')+sel('force',['kN','N'],'Force')+sel('moment',['kN·m','N·mm'],'Moment')+'</div>'+
+  '<div class="cards axialCards">'+
+  card('Max deflection',fmt('defl',r.maxDefl.value)+' '+U.defl+'<small> at x = '+num(r.maxDefl.x)+' m</small>',asked('deflection'))+
+  card('Max |BM|',fmt('moment',r.maxM.value)+' '+U.moment+'<small> at x = '+num(r.maxM.x)+' m</small>',asked('moment'))+
+  card('Max |SF|',fmt('force',r.maxV.value)+' '+U.force+'<small> at x = '+num(r.maxV.x)+' m</small>',asked('shear'))+
+  card('Reactions',reac.join('<br>'),asked('reaction'))+
+  card('Slopes at nodes',slopes.join('<br>'),asked('slope'))+'</div>'+
+  '<section><div class="head row"><h2>'+icon('chart')+'Loading, SFD, BMD and deflection</h2></div><div id="graph" style="height:880px"></div></section>'+
+  '<section><div class="head row"><h2>'+icon('diagram')+'Bending simulation</h2><button id="replay">'+icon('reset')+'Replay</button></div><div id="shape"></div>'+
+  '<div class="pad row wrap"><label>Scale <input id="bscale" type="range" min="1" max="100" value="50"></label><div class="legend small">|Deflection| <span style="color:#175fe9">low</span> → <span style="color:#c93131">high</span></div></div></section>';
+ if(redisplay&&window.Plotly&&$('graph'))Plotly.purge('graph');
+ beamPlots(r);beamAnimation(r)
+}
+function beamPlots(r){
+ const g=$('graph');
+ if(!window.Plotly){g.style.height='auto';g.textContent='Reconnect to the internet and reload to display the charts.';return}
+ const {x,V,M,v}=r.plots,U=beamOut,inp=r.input;
+ const Vy=V.map(a=>bo('force',a)),My=M.map(a=>bo('moment',a)),vy=v.map(a=>bo('defl',a));
+ // Loading intensity per element (kN/m, negative down) and point loads.
+ const lx=[],ly=[];
+ r.els.forEach(e=>{const a=inp.nodes[e.i],b=inp.nodes[e.j];lx.push(a,a,b,b);ly.push(0,e.w,e.w,0)});
+ const trace=(y,axis,color,name,unit,fill=true)=>({x,y,yaxis:axis,mode:'lines',name,line:{color,width:2.6},fill:fill?'tozeroy':'none',fillcolor:color+'22',hovertemplate:name+' = %{y:.5g} '+unit+'<extra></extra>'});
+ const data=[
+   {x:lx,y:ly,yaxis:'y',mode:'lines',name:'w',line:{color:'#c93131',width:2},fill:'tozeroy',fillcolor:'#c9313122',hovertemplate:'w = %{y:.4g} kN/m<extra></extra>'},
+   {x:inp.points.map(p=>p.x),y:inp.points.map(()=>0),yaxis:'y',mode:'markers+text',name:'P',marker:{symbol:inp.points.map(p=>p.F<0?'triangle-down':'triangle-up'),size:15,color:'#c93131'},text:inp.points.map(p=>num(Math.abs(p.F))+' kN'),textposition:'top center',hovertemplate:'Point load %{text}<extra></extra>'},
+   {x:inp.moments.map(p=>p.x),y:inp.moments.map(()=>0),yaxis:'y',mode:'markers+text',name:'M',marker:{symbol:'circle-open',size:16,color:'#c93131',line:{width:3}},text:inp.moments.map(p=>num(Math.abs(p.M))+' kN·m '+(p.M<0?'↻':'↺')),textposition:'top center',hovertemplate:'Moment %{text}<extra></extra>'},
+   trace(Vy,'y2','#175fe9','V',U.force),trace(My,'y3','#7c3aed','M',U.moment),trace(vy,'y4','#0f8a5f','v',U.defl)
+ ];
+ const notes=[];
+ const peaks=(y,axis,unit)=>{
+   let hi=0,lo=0;y.forEach((val,i)=>{if(val>y[hi])hi=i;if(val<y[lo])lo=i});
+   for(const i of new Set([hi,lo]))if(Math.abs(y[i])>1e-9)notes.push({x:x[i],y:y[i],xref:'x',yref:axis,text:(+y[i].toPrecision(5))+' '+unit,showarrow:true,arrowhead:0,ax:0,ay:y[i]>0?-22:22,font:{size:12}})
+ };
+ peaks(Vy,'y2',U.force);peaks(My,'y3',U.moment);peaks(vy,'y4',U.defl);
+ for(let i=1;i<x.length;i++)if(Vy[i-1]*Vy[i]<0&&x[i]!==x[i-1]&&Math.abs(Vy[i-1]-Vy[i])<Math.max(...Vy.map(Math.abs))){
+   const z=x[i-1]+(x[i]-x[i-1])*Vy[i-1]/(Vy[i-1]-Vy[i]);
+   notes.push({x:z,y:0,xref:'x',yref:'y2',text:'V = 0 at '+num(+z.toPrecision(4))+' m',showarrow:true,arrowhead:0,ax:0,ay:-26,font:{size:11,color:'#175fe9'}})
+ }
+ const axis=(title,domain)=>({title,domain,gridcolor:'#e5edf6',zerolinecolor:'#748aa6',automargin:true});
+ const layout={margin:{t:20,b:52,l:78,r:24},font:{family:'Segoe UI,Arial',size:13},showlegend:false,
+  hovermode:'x unified',hoversubplots:'axis',annotations:notes,
+  xaxis:{title:'x (m)',anchor:'y4',range:[0,inp.total],showspikes:true,spikemode:'across',spikesnap:'cursor',spikethickness:1,spikecolor:'#556',gridcolor:'#e5edf6'},
+  yaxis:axis('Load (kN/m)',[.8,1]),yaxis2:axis('Shear V ('+U.force+')',[.54,.75]),yaxis3:axis('Moment M ('+U.moment+')',[.28,.49]),yaxis4:axis('Deflection v ('+U.defl+')',[0,.23])};
+ Plotly.newPlot(g,data,layout,{displayModeBar:false,responsive:true})
+}
+function beamAnimation(r){
+ const {x,v}=r.plots,total=r.input.total,maxV=Math.max(1e-15,...v.map(Math.abs));
+ const W=840,x0=50,len=740,y0=96,sx=a=>x0+len*a/total,slider=$('bscale');
+ let start=0;
+ function paint(f){
+   const amp=f*58*slider.value/50/maxV;
+   let s=line(x0,y0,x0+len,y0,'#b9c5d4',2,'stroke-dasharray="6 6"');
+   for(let i=1;i<x.length;i++){
+     const k=Math.abs(v[i])/maxV,c='rgb('+[23+178*k,95-46*k,233-184*k].map(Math.round).join(',')+')';
+     s+=line(sx(x[i-1]),y0-v[i-1]*amp,sx(x[i]),y0-v[i]*amp,c,7,'stroke-linecap="round"')
+   }
+   r.input.spanX.forEach((p,j)=>{const t=d.supports[j];if(t!=='None')s+='<path d="M'+sx(p)+' '+(y0+6)+'l-10 17h20z" fill="#e1e8f2" stroke="#556" stroke-width="1.5"/>'});
+   $('shape').innerHTML='<svg viewBox="0 0 '+W+' 190" role="img" aria-label="Deflected beam">'+s+'</svg>'
+ }
+ function run(now){if(!start)start=now;const f=Math.min(1,(now-start)/1000);paint(1-(1-f)**3);if(f<1)anim=requestAnimationFrame(run)}
+ slider.oninput=()=>{cancelAnimationFrame(anim);paint(1)};
+ ($('replay').onclick=()=>{cancelAnimationFrame(anim);start=0;if(matchMedia('(prefers-reduced-motion: reduce)').matches)paint(1);else anim=requestAnimationFrame(run)})()
+}
+document.addEventListener('change',e=>{
+ const k=e.target.dataset.beamout;
+ if(!k||t!=='beam')return;
+ beamOut[k]=e.target.value;closePop();
+ if(cachedBeam)showBeam(cachedBeam,true,true)
+});
 </script>
 </body></html>
