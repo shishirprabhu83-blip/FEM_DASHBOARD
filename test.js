@@ -1,5 +1,5 @@
 // FEMora test runner. Usage: node test.js
-// Runs the axial and beam tests that live in solver.html (runAllTests), so the page
+// Runs the axial, beam and truss tests that live in solver.html (runAllTests), so the page
 // and this script always test the same code. Exit code 1 if anything fails.
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');

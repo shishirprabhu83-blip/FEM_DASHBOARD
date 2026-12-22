@@ -14,6 +14,12 @@ Select the **Beam** tab, choose an example or paste a question, then select **Ex
 
 `beamSolver.js` is the beam solver (Euler–Bernoulli elements, elimination method, kN and m). The same source is embedded in `solver.html` between the `BEGIN beamSolver.js` and `END beamSolver.js` markers. `beamInputs()` converts the question units to kN, m, kN/m² and m⁴ just before solving. The steps follow the notebook order, from unit conversion to the equilibrium check.
 
+### Trusses
+
+Select the **Truss** tab, choose an example or paste a question, then select **Extract Values**. FEMora reads node coordinates such as `node 1 (0, 0) mm`, or builds them from a figure description (`base of 800 mm`, `400 mm high`, `apex at mid-span`, `equilateral of side 2 m`, `inclined at 45°`). It reads members (`1-2`, `1→2`, `element 1 joins nodes 1 and 2`), areas (`A1 = 1500 mm², A2 = A3 = 2000 mm²` or one shared A), E or a material name, pinned and roller supports, and loads that act down, up, horizontally or at an angle θ (Fx = P cos θ, Fy = P sin θ). You can also add nodes and members in the tables, or press **✎ Draw** in the diagram: click empty space to add a node and drag from one node to another to add a member. The diagram has a **Figure** view and an **FE model (DOFs)** view with q1/F1 … labels. An inclined roller is reported as not supported yet.
+
+`trussSolver.js` is the truss solver (2D bar elements, elimination method, N, mm and MPa). The same source is embedded in `solver.html` between the `BEGIN trussSolver.js` and `END trussSolver.js` markers. `trussInputs()` converts the question units just before solving.
+
 ### Axial bars with a rigid stop
 
 The left end is fixed. Choose a free end (**None**), a second fixed support or a rigid wall with a nonnegative gap. Positive loads act to the right. Set the length, area and modulus for each element, or edit a shared value in the diagram. Editing the total length rescales all segments proportionally.
@@ -36,7 +42,7 @@ The original `FEM.html` is also included for standalone use with its optional lo
 node test.js
 ```
 
-This prints PASS or FAIL for every check and exits with code 1 if any check fails. It runs `testAxial()`, `testBeam()`, the four axial test cases and eight beam test cases. The beam cases are the class question, a simply supported UDL, a cantilever tip load, the class question in other units, a point load, a partial UDL, an end moment and a question with missing values. The same tests run in the browser from the **Run tests** button in the solver header. The test cases live in `solver.html` (`axialTestCases` and `beamTestCases`), so the page and the script always test the same code. Each check must be within 0.1 % of the expected value.
+This prints PASS or FAIL for every check and exits with code 1 if any check fails. It runs `testAxial()`, `testBeam()`, `testTruss()`, the four axial test cases, eight beam test cases and seven truss test cases. The beam cases are the class question, a simply supported UDL, a cantilever tip load, the class question in other units, a point load, a partial UDL, an end moment and a question with missing values. The truss cases are the class 3-bar truss (from the figure description and from coordinates), a two-bar bracket, the class question in m, cm², GPa and N, an equilateral truss with a horizontal load, an inclined load and a question with missing values. The same tests run in the browser from the **Run tests** button in the solver header. The test cases live in `solver.html` (`axialTestCases`, `beamTestCases` and `trussTestCases`), so the page and the script always test the same code. Each check must be within 0.1 % of the expected value.
 
 ## Publish updates
 
@@ -44,12 +50,12 @@ GitHub Pages publishes the `/docs` directory of the `main` branch. Edit the root
 
 ```shell
 node publish.mjs
-git add index.html solver.html axialSolver.js beamSolver.js test.js docs
+git add index.html solver.html axialSolver.js beamSolver.js trussSolver.js test.js docs
 git commit -m "Update FEMora"
 git push origin main
 ```
 
-The script runs the same axial tests as `node test.js` and checks navigation, syntax, sample calculations, conversions and axial boundary cases before copying the pages into `docs/`. If a solver changes, keep its embedded block in `solver.html` identical to `axialSolver.js` or `beamSolver.js`. The script checks this match and requires no npm packages.
+The script runs the same tests as `node test.js` and checks navigation, syntax, sample calculations, conversions and axial boundary cases before copying the pages into `docs/`. If a solver changes, keep its embedded block in `solver.html` identical to `axialSolver.js`, `beamSolver.js` or `trussSolver.js`. The script checks this match and requires no npm packages.
 
 | Sample | Reference results |
 | --- | --- |
@@ -57,6 +63,7 @@ The script runs the same axial tests as `node test.js` and checks navigation, sy
 | Stepped bar | End displacement 0.375 mm, stresses 50 and 100 MPa |
 | Simply supported beam | Peak moment 24 kN·m, midspan deflection 50 mm down |
 | Two-member truss | Member 1–3 in compression at 40 kN, member 2–3 in tension at 50 kN |
+| Class 3-bar truss | q3 = 0.2 mm, q5 = 0.1 mm, q6 = −0.312132 mm, σ = +50, −53.03, −53.03 MPa, reactions 0, 75 and 75 kN |
 
 ## Project team
 
