@@ -127,13 +127,24 @@ function solve(d,preview=false){
  let zeros=()=>Array(nd).fill(0),K=zeros().map(zeros),F=zeros();
  for(let r of p){
  if(a||tr){check(Number.isInteger(r.node)&&r.node>=1&&r.node<=(a?nd:n.length),'Load node must be an existing node number.');
- if(a)F[r.node-1]+=1000*r.P;else{F[2*r.node-2]+=1000*r.Fx;F[2*r.node-1]+=1000*r.Fy}}
+ if(a){
+   check(Number.isFinite(r.P),'Enter a signed axial force in kN.');
+   F[r.node-1]+=r.P*1000; // The direction control sets the sign of P.
+ }else{F[2*r.node-2]+=1000*r.Fx;F[2*r.node-1]+=1000*r.Fy}}
  else{check(['Point','Moment','UDL'].includes(r.kind),'Choose a beam load type.');if(r.kind!=='UDL')F[2*X.indexOf(r.x)+(r.kind==='Moment'?1:0)]+=r.P*(r.kind==='Point'?-1000:1e6)}
  }
  if(preview)return;
  check(p.length,'Add a load before starting the solver.');
  for(let e of els){
- let {i,j,L:r,A,l,m,w}=e,D=a?[i,j]:[2*i,2*i+1,2*j,2*j+1],v=a?[-1,1]:[-l,-m,l,m],k0=beam?EI/r**3:(a?e.E:E*1000)*A/r,
+ if(a){
+   const {i,j,A,E,L}=e;
+   const k=A*E/L; // E has already been converted from GPa to N/mm².
+   K[i][i]+=k; K[i][j]-=k;
+   K[j][i]-=k; K[j][j]+=k;
+   Object.assign(e,{k0:k,k:[[k,-k],[-k,k]],D:[i,j],v:[-1,1],f:[0,0]});
+   continue;
+ }
+ let {i,j,L:r,A,l,m,w}=e,D=[2*i,2*i+1,2*j,2*j+1],v=[-l,-m,l,m],k0=beam?EI/r**3:E*1000*A/r,
  k=(beam?[[12,6*r,-12,6*r],[6*r,4*r*r,-6*r,2*r*r],[-12,-6*r,12,-6*r],[6*r,2*r*r,-6*r,4*r*r]]:v.map(x=>v.map(y=>x*y))).map(row=>row.map(x=>x*k0)),f=beam?[w*r/2,w*r*r/12,w*r/2,-w*r*r/12]:D.map(()=>0);
  D.forEach((u,z)=>{F[u]+=f[z];D.forEach((o,g)=>K[u][o]+=k[z][g])});Object.assign(e,{D,k,f,k0,v:beam?[]:v})
  }
@@ -157,32 +168,38 @@ function solve(d,preview=false){
  return {q,lhs,rhs,indices:free,upper};
  }
  const targets=zeros(),end=nd-1;
+ // Test the free end with q1 exactly zero, before adding any penalties.
  const trial=a&&d.right==='Gap'?linearSystem(K,F,[0],targets):null;
  const trialEnd=trial?.q[end];
- const equal=!!trial&&Math.abs(trialEnd-d.gap)<=1e-12*Math.max(Math.abs(trialEnd),d.gap);
- const closed=!!trial&&(trialEnd>d.gap||equal);
+ const equal=!!trial&&Math.abs(trialEnd-d.gap)<=16*Number.EPSILON*Math.max(Math.abs(trialEnd),d.gap);
+ const closed=!!trial&&(trialEnd>=d.gap||equal);
  if(a&&(closed||d.right==='Fixed')){
    fixed.push(end);
    if(closed)targets[end]=d.gap;
  }
  const free=all.filter(i=>!fixed.includes(i));
- const C=a&&d.method==='Penalty'?Math.max(...K.map((row,i)=>row[i]))*1e4:0;
+ const C=a&&d.method==='Penalty'?Math.max(...K.map((row,i)=>Math.abs(row[i])))*1e4:0;
  let system;
  if(C){
-   const modified=K.map(row=>row.slice()),loads=F.slice();
-   for(const i of fixed){modified[i][i]+=C;loads[i]+=C*targets[i]}
-   system=linearSystem(modified,loads,[],zeros());
+   const Kmod=K.map(row=>row.slice()),Fmod=F.slice();
+   for(const i of fixed)Kmod[i][i]+=C;
+   for(const i of fixed)Fmod[i]+=C*targets[i];
+   system=linearSystem(Kmod,Fmod,[],zeros());
  }else system=linearSystem(K,F,fixed,targets);
  const {q}=system;
- const R=K.map((row,i)=>!fixed.includes(i)?0:C?-C*(q[i]-targets[i]):dot(row,q)-F[i]);
+ const R=zeros();
+ for(const i of fixed)R[i]=C?-C*(q[i]-targets[i]):dot(K[i],q)-F[i];
  const plots=[[],[],[]];
  for(let e of els){
  let u=e.D.map(i=>q[i]),r=e.L;e.u=u;e.forces=e.k.map((row,i)=>dot(row,u)-e.f[i]);
- if(!beam){e.force=e.k0*dot(e.v,u);e.stress=e.force/e.A;
  if(a){
-   e.strain=(u[1]-u[0])/e.L;
+   const extension=q[e.j]-q[e.i];
+   e.strain=extension/e.L;
+   e.stress=e.E*extension/e.L;
+   e.force=e.A*e.stress;
    e.roundoff=Math.abs(u[1]-u[0])<=32*Number.EPSILON*Math.max(Math.abs(u[0]),Math.abs(u[1]));
- }
+ }else if(tr){
+   e.force=e.k0*dot(e.v,u);e.stress=e.force/e.A;
  }else{
  let [V,H]=e.forces,w=e.w,at=x=>u[0]+x*(u[1]+x*(-H/2+x*(V/6+x*w/24))/EI),slope=x=>u[1]+x*(-H+x*(V/2+x*w/6))/EI;
  let xs=Array.from({length:81},(_,i)=>r*i/80);
@@ -194,8 +211,9 @@ function solve(d,preview=false){
  let result={q,R,F,K,els,X,free,fixed,plots,EI};
  if(a){
    const residual=[...F,...R].reduce((v,x)=>v+x,0);
-   const balanced=Math.abs(residual)<=1e-8*Math.max(1,...F.map(Math.abs),...R.map(Math.abs));
-   Object.assign(result,{C,targets,trial,closed,equal,system,residual,balanced});
+   const tolerance=0.001*p.reduce((sum,l)=>sum+Math.abs(l.P*1000),0);
+   const balanced=tolerance===0?residual===0:Math.abs(residual)<tolerance;
+   Object.assign(result,{C,targets,trial,closed,equal,system,residual,tolerance,balanced});
  }
  JSON.stringify(result,(k,v)=>{if(typeof v==='number')check(Number.isFinite(v),'Check for missing or excessively large values.');return v});return result
 }
@@ -574,92 +592,126 @@ function draw(){
 const tex=x=>num(x).replace(/e([+-]?\d+)/,'\\times10^{$1}'),vec=a=>'\\begin{Bmatrix}'+a.map(tex).join('\\\\')+'\\end{Bmatrix}',mat=a=>'\\begin{bmatrix}'+a.map(row=>row.map(tex).join('&')).join('\\\\')+'\\end{bmatrix}';
 function math(s){return window.katex?katex.renderToString(s,{throwOnError:false,displayMode:true,strict:false,maxExpand:50000}):s}
 const eq=s=>'<div class="eq">'+math(s)+'</div>',tip=(v,s)=>'<span tabindex="0" data-tip="'+(tips.push(s)-1)+'">'+v+'</span>',peak=a=>a.reduce((p,r)=>Math.abs(r[1])>Math.abs(p[1])?r:p);
-const barTitles=()=>['Given data and connectivity','Element stiffness matrices','Global stiffness and load vector','Gap check',d.method+' method','Nodal displacements','Element strains and stresses','Support reactions','Equilibrium check'];
+function barTitles(){
+ return ['Given data and element stiffness','Global stiffness matrix','Applied load vector','Gap check',
+   ...(d.method==='Penalty'?['Penalty constant','Modified stiffness matrix','Modified load vector']:['Elimination method']),
+   'Nodal displacements','Support reactions','Element strains and stresses','Equilibrium check']
+}
 function showBar(r,instant){
- // Only suppress differences at floating-point resolution in the displayed data.
+ // No display rounding enters the assembly, linear solve or force recovery.
  r={...r,els:r.els.map(e=>e.roundoff?{...e,force:0,strain:0,stress:0}:e)};
- const {q,F,K,R,els,C,targets,trial,closed,equal,system,fixed,balanced,residual}=r;
- const n=els.length,end=n+1,steps=Array(9).fill(''),T=String.raw;
+ const {q,F,K,R,els,C,targets,trial,closed,equal,system,fixed,balanced,residual,tolerance}=r;
+ const n=els.length,end=n+1,steps=[],T=String.raw;
  tips=[];
- const float=x=>String(+x.toPrecision(4)),fmt=x=>float(x).replace(/e\+?(-?\d+)/,'\\times10^{$1}');
- const sci=x=>{if(x===0)return '0';const [v,k]=x.toExponential(3).split('e');return T`${+v}\times10^{${+k}}`};
- const disp=x=>Math.abs(x)>=1e-4&&Math.abs(x)<1000?x.toFixed(4):x===0?'0.0000':sci(x);
+ const fmt=x=>String(+x.toPrecision(12)).replace(/e\+?(-?\d+)/,'\\times10^{$1}');
+ const sci=(x,places=4)=>{
+   if(!x)return '0';
+   const [m,p]=x.toExponential(places).split('e');
+   return T`${m}\times10^{${+p}}`
+ };
+ const compact=x=>Math.abs(x)>=1e6||Math.abs(x)>0&&Math.abs(x)<1e-4?sci(x):fmt(x);
+ const disp=x=>Math.abs(x)>0&&Math.abs(x)<1e-5?sci(x,2):x.toFixed(6);
+ const qText=x=>Math.abs(x)>0&&Math.abs(x)<1e-5?x.toExponential(2):x.toFixed(6);
+ const forceText=x=>(x/1000).toFixed(3);
+ const stressText=x=>(x>0?'+':'')+x.toFixed(2);
  const column=items=>T`\begin{Bmatrix}${items.join('\\\\')}\end{Bmatrix}`;
- const matrix=(m,scale=1)=>T`\begin{bmatrix}${m.map(row=>row.map(x=>fmt(x/scale)).join('&')).join('\\\\')}\end{bmatrix}`;
- const systemLine=o=>o.indices.length?eq(T`${matrix(o.lhs)}${column(o.indices.map(i=>T`q_{${i+1}}`))}=${column(o.rhs.map(fmt))}`):'<p>All nodal displacements are prescribed.</p>';
+ const qVector=indices=>column(indices.map(i=>T`q_{${i+1}}`));
+ const scaled=x=>Math.abs(x)>0&&Math.abs(x)<1e-4?sci(x):String(+x.toFixed(4));
+ const matrix=(m,scale=1)=>T`\begin{bmatrix}${m.map(row=>row.map(x=>scale===1?compact(x):scaled(x/scale)).join('&')).join('\\\\')}\end{bmatrix}`;
+ const systemLine=o=>o.indices.length?eq(T`${matrix(o.lhs)}${qVector(o.indices)}=${column(o.rhs.map(compact))}`):'<p>All nodal displacements are prescribed.</p>';
  const table=(head,rows)=>'<div class="scroll frame"><table><thead><tr>'+head.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
  const state=e=>e.stress===0?'Zero':e.stress>0?'Tension':'Compression';
- const stressEq=e=>T`\sigma_{${e.i+1}}=\frac{${fmt(e.E)}}{${fmt(e.L)}}\left(${fmt(e.u[1])}-(${fmt(e.u[0])})\right)\approx ${fmt(e.stress)}\ \mathrm{MPa}`;
+ const stressEq=e=>T`\sigma_{${e.i+1}}=\frac{${fmt(e.E)}\left(${fmt(e.u[1])}-(${fmt(e.u[0])})\right)}{${fmt(e.L)}}\approx ${stressText(e.stress)}\ \mathrm{MPa}`;
  const reactionEq=i=>{
-   if(!fixed.includes(i))return T`R_{${i+1}}=0\quad\text{(free end)}`;
-   return C?T`R_{${i+1}}=-C(q_{${i+1}}-a_{${i+1}})\approx -(${sci(C)})(${sci(q[i]-targets[i])})\approx ${fmt(R[i]/1000)}\ \mathrm{kN}`:
-     T`R_{${i+1}}=(Kq-F)_{${i+1}}=\frac{${fmt(K[i].reduce((v,x,j)=>v+x*q[j],0))}-(${fmt(F[i])})}{10^3}\approx ${fmt(R[i]/1000)}\ \mathrm{kN}`
+   const j=i+1;
+   if(!fixed.includes(i))return T`R_{${j}}=0.000\ \mathrm{kN}\quad\text{(free end)}`;
+   if(!C)return T`R_{${j}}=(Kq-F)_{${j}}=\frac{${fmt(K[i].reduce((v,x,j)=>v+x*q[j],0))}-(${fmt(F[i])})}{10^3}\approx ${forceText(R[i])}\ \mathrm{kN}`;
+   const delta=q[i]-targets[i];
+   return T`\begin{aligned}R_{${j}}&=-C(q_{${j}}-a_{${j}})\\
+    &\approx -${sci(C)}\left(${fmt(q[i])}-${fmt(targets[i])}\right)\ \mathrm{N}\\
+    &\approx -${sci(C)}\left(${sci(delta,7)}\right)\ \mathrm{N}\\
+    &\approx ${R[i].toFixed(3)}\ \mathrm{N}=${forceText(R[i])}\ \mathrm{kN}\end{aligned}`
  };
  const qTip=i=>{
-   if(!C&&fixed.includes(i))return T`q_{${i+1}}=a_{${i+1}}=${fmt(targets[i])}`;
+   if(!C&&fixed.includes(i))return T`q_{${i+1}}=a_{${i+1}}=${disp(targets[i])}`;
    const j=system.indices.indexOf(i),off=system.lhs[j].reduce((v,c,k)=>v+(k===j?0:c*q[system.indices[k]]),0);
    return T`q_{${i+1}}=\frac{${fmt(system.rhs[j])}-(${fmt(off)})}{${fmt(system.lhs[j][j])}}\approx${disp(q[i])}\ \mathrm{mm}`
  };
- steps[0]='<p>Positive forces and displacements act to the right. Use N, mm and MPa throughout.</p>'+
+ steps.push('<p>Use N, mm and N/mm² (MPa). Rightward loads are positive.</p>'+
    table(['Element','Nodes','L (mm)','A (mm²)','E (N/mm²)'],els.map(e=>[e.i+1,(e.i+1)+' → '+(e.j+1),num(e.L),num(e.A),num(e.E)]))+
-   eq(d.loads.map(l=>T`P_{${l.node}}=${fmt(l.P)}\times10^3\ \mathrm{N}`).join(',\\quad '))+
-   eq(T`q_1=0,\qquad `+(trial?T`a=${fmt(d.gap)}\ \mathrm{mm}`:d.right==='Fixed'?T`q_{${end}}=0`:T`R_{${end}}=0`));
- steps[1]=eq(T`k^{(e)}=\frac{A_e E_e}{L_e}\begin{bmatrix}1&-1\\-1&1\end{bmatrix}`)+
-   els.map(e=>eq(T`k^{(${e.i+1})}=\frac{${fmt(e.A)}\times ${fmt(e.E/1000)}\times10^3}{${fmt(e.L)}}\begin{bmatrix}1&-1\\-1&1\end{bmatrix}\approx ${sci(e.k0)}\begin{bmatrix}1&-1\\-1&1\end{bmatrix}\ \mathrm{N/mm}`)).join('');
- steps[2]=eq(T`K=\sum_e T_e^T k^{(e)}T_e\approx 10^5\times${matrix(K,1e5)}\ \mathrm{N/mm}`)+
-   eq(T`F=${column(F.map(f=>f?fmt(f/1e3)+'\\times 10^3':'0'))}\ \mathrm N`)+
-   '<p class="small">Each connectivity matrix T selects the two element nodes. The solver uses unrounded entries.</p>';
+   eq(T`k_e=\frac{A_e E_e}{L_e},\qquad [k]^{(e)}=k_e\begin{bmatrix}1&-1\\-1&1\end{bmatrix}`)+
+   els.map(e=>eq(T`k_{${e.i+1}}=\frac{${fmt(e.A)}\times ${fmt(e.E)}}{${fmt(e.L)}}\approx ${e.k0.toFixed(2)}\approx ${sci(e.k0)}\ \mathrm{N/mm}`)).join(''));
+ steps.push('<p>Add each element matrix into the two rows and columns of its connected nodes.</p>'+
+   eq(T`K=\sum_e T_e^T[k]^{(e)}T_e\approx 10^5\times${matrix(K,1e5)}\ \mathrm{N/mm}`));
+ steps.push(eq(d.loads.map(l=>T`P_{${l.node}}=${l.P.toFixed(3)}\times10^3=${fmt(l.P*1000)}\ \mathrm N`).join(',\\quad '))+
+   eq(T`F=${column(F.map(fmt))}\ \mathrm N`));
  if(trial){
-   const freeEnd=trial.q[n];
-   steps[3]='<p>Fix only the left end and solve for the unconstrained right end.</p>'+
-     systemLine(trial)+eq(T`q^{\rm free}=${column(trial.q.map(fmt))}\ \mathrm{mm}`)+
-     '<p class="barCallout">Free end displacement = '+float(freeEnd)+' mm '+(equal?'=':closed?'&gt;':'&lt;')+' gap '+float(d.gap)+' mm → gap '+(closed?'closes':'stays open')+'</p>'+
-     eq(closed?T`q_{${end}}=a=${fmt(d.gap)}\ \mathrm{mm}`:T`R_{${end}}=0,\quad\text{right end free}`)
- }else steps[3]=d.right==='Fixed'?'<p>Both ends are fixed. Prescribe zero displacement at both walls.</p>':'<p>No right wall. The right end is free and its reaction is zero.</p>';
- steps[4]=eq(fixed.map(i=>T`a_{${i+1}}=${fmt(targets[i])}\ \mathrm{mm}`).join(',\\quad '));
+   steps.push('<p>Set q₁ = 0 exactly. Ignore the right wall for this trial solve.</p>'+
+     systemLine(trial)+eq(T`q^{\rm free}=${column(trial.q.map(disp))}\ \mathrm{mm}`)+
+     '<p class="barCallout">Free end displacement = '+num(trial.q[n])+' mm '+(equal?'=':closed?'≥':'&lt;')+' gap '+num(d.gap)+' mm → gap '+(closed?'closes':'stays open')+'</p>'+
+     eq(closed?T`a_{${end}}=${fmt(d.gap)}\ \mathrm{mm}`:T`R_{${end}}=0.000\ \mathrm{kN},\quad\text{right end free}`))
+ }else steps.push(d.right==='Fixed'?'<p>Both ends are fixed. Prescribe zero displacement at both walls.</p>':'<p>No right wall. The right end is free and its reaction is zero.</p>');
+ const prescribed=eq(fixed.map(i=>T`a_{${i+1}}=${fmt(targets[i])}\ \mathrm{mm}`).join(',\\quad '));
  if(C){
-   steps[4]+=eq(T`C=\max_i(K_{ii})\times10^4=${sci(C/1e4)}\times10^4\approx ${sci(C)}\ \mathrm{N/mm}`);
-   for(const i of fixed){
+   steps.push(prescribed+eq(T`C=\max_i|K_{ii}|\times10^4\approx ${sci(C/1e4)}\times10^4\approx ${sci(C)}\ \mathrm{N/mm}`));
+   steps.push(K.map((row,i)=>{
+     const j=i+1,diag=T`K_{${j},${j}}`;
+     return eq(fixed.includes(i)?
+       T`\widetilde K_{${j},${j}}=${diag}+C\approx ${sci(row[i])}+${sci(C)}\approx ${scaled(system.lhs[i][i]/1e5)}\times10^5\ \mathrm{N/mm}`:
+       T`\widetilde K_{${j},${j}}=${diag}\approx ${sci(row[i])}\ \mathrm{N/mm}\quad\text{(unchanged)}`)
+   }).join('')+eq(T`K_{\rm mod}\approx10^5\times${matrix(system.lhs,1e5)}\ \mathrm{N/mm}`));
+   const forceSteps=F.map((f,i)=>{
      const j=i+1;
-     steps[4]+=eq(T`\widetilde K_{${j},${j}}=K_{${j},${j}}+C,\qquad \widetilde F_{${j}}=F_{${j}}+C\,a_{${j}}=${fmt(F[i])}+C(${fmt(targets[i])})`)
-   }
-   steps[4]+=eq(T`\widetilde K q=\widetilde F`)+systemLine(system)+
-     '<p class="small">Penalty constraints allow a small displacement error. The force calculation uses the full offset from each target.</p>'
+     if(!fixed.includes(i))return eq(T`\widetilde F_{${j}}=F_{${j}}=${fmt(f)}\ \mathrm N\quad\text{(no support, unchanged)}`);
+     const value=system.rhs[i];
+     const answer=Math.abs(value)>=1e6?sci(value,4).replace(/(\.\d*?[1-9]|\.0)0+(?=\\times)/,"$1"):fmt(value);
+     return eq(T`\widetilde F_{${j}}=F_{${j}}+C\,a_{${j}}=${fmt(f)}+(${sci(C)})(${fmt(targets[i])})\approx ${answer}\ \mathrm N`)
+   }).join('');
+   steps.push(forceSteps+eq(T`F_{\rm mod}=${column(system.rhs.map(fmt))}=10^5\times${column(system.rhs.map(v=>fmt(v/1e5)))}\ \mathrm N`)+
+     '<p class="small">The solver keeps full precision for the stiffness, penalty and modified loads.</p>');
  }else{
-   steps[4]+='<p>Remove prescribed rows and columns, moving their contributions to the right-hand side.</p>'+
-     eq(T`K_{ff}q_f=F_f-K_{fc}a_c`)+systemLine(system)
+   steps.push(prescribed+'<p>Move the known displacement terms to the right side and eliminate the supported rows and columns.</p>'+
+     eq(T`K_{ff}q_f=F_f-K_{fc}a_c`)+systemLine(system))
  }
  let reduction='';
  if(system.indices.length){
    const count=system.indices.length,row=system.upper.at(-1);
-   reduction='<p>Gaussian elimination with partial pivoting gives the upper triangular system.</p>'+
-     eq('\\left[\\begin{array}{'+'r'.repeat(count)+'|r}'+system.upper.map(line=>line.map(fmt).join('&')).join('\\\\')+'\\end{array}\\right]')+
+   reduction=(C?eq(T`K_{\rm mod}q=F_{\rm mod}`)+eq(T`10^5${matrix(system.lhs,1e5)}${qVector(system.indices)}\approx10^5${column(system.rhs.map(v=>fmt(v/1e5)))}`):'')+
+     '<p>Gaussian elimination with partial pivoting gives the upper triangular system.</p>'+
+     eq('\\left[\\begin{array}{'+'r'.repeat(count)+'|r}'+system.upper.map(line=>line.map(compact).join('&')).join('\\\\')+'\\end{array}\\right]')+
      '<p>Back-substitute starting with the last row.</p>'+
-     eq('q_{'+(system.indices.at(-1)+1)+'}=\\frac{'+fmt(row[count])+'}{'+fmt(row[count-1])+'}\\approx '+disp(q[system.indices.at(-1)])+'\\ \\mathrm{mm}')
+     eq(T`q_{${system.indices.at(-1)+1}}=\frac{${fmt(row[count])}}{${fmt(row[count-1])}}\approx ${disp(q[system.indices.at(-1)])}\ \mathrm{mm}`)
  }
- steps[5]=reduction+
-   eq(T`q=${column(q.map(disp))}\ \mathrm{mm}`)+q.map((v,i)=>tip('q'+(i+1)+' = '+(Math.abs(v)>0&&Math.abs(v)<1e-4?float(v):v.toFixed(4))+' mm',qTip(i))).join(' &nbsp; ');
- steps[6]=eq(T`\varepsilon_e=\frac{q_j-q_i}{L_e},\qquad \sigma_e=E_e\varepsilon_e=\frac{E_e}{L_e}(q_j-q_i)`)+
+ steps.push(reduction+eq(T`q\approx${column(q.map(disp))}\ \mathrm{mm}`)+
+   q.map((v,i)=>tip('q'+(i+1)+' = '+qText(v)+' mm',qTip(i))).join(' &nbsp; '));
+ steps.push(eq(C?T`R_i=-C(q_i-a_i)`:T`R=Kq-F`)+
+   (C?'<p class="small">Use the unrounded displacement at each support. Rounding before subtracting the target changes the reaction.</p>':'')+
+   [0,n].map(i=>(C&&fixed.includes(i)?eq(T`q_{${i+1}}\approx ${disp(q[i])}\ \mathrm{mm},\qquad a_{${i+1}}=${fmt(targets[i])}\ \mathrm{mm}`):'')+eq(reactionEq(i))).join(''));
+ steps.push(eq(T`\varepsilon_e=\frac{q_j-q_i}{L_e},\qquad \sigma_e=\frac{E_e(q_j-q_i)}{L_e}`)+
    els.map(e=>eq(T`\varepsilon_{${e.i+1}}\approx ${sci(e.strain)},\qquad `+stressEq(e))).join('')+
-   table(['Element','Strain','Stress (MPa)','Force (kN)','State'],els.map(e=>[e.i+1,float(e.strain),tip(float(e.stress),stressEq(e)),tip(float(e.force/1000),T`N=${fmt(e.A)}(${fmt(e.stress)})\approx ${fmt(e.force)}\ \mathrm N`),state(e)]));
- steps[7]=eq(C?T`R_i=-C(q_i-a_i)`:T`R=Kq-F`)+[0,n].map(i=>eq(reactionEq(i))).join('');
- const terms=[...F.filter(Boolean),R[0],R[n]].map(v=>v/1000);
- const expression=terms.map((v,i)=>(v<0?' − ':i?' + ':'')+float(Math.abs(v))).join('');
- const roundedZero=Math.abs(terms.reduce((s,v)=>s+Number(float(v)),0))<1e-10;
- steps[8]=eq(T`\sum F_x=\sum_i P_i+R_1+R_{${end}}\approx ${fmt(residual)}\ \mathrm{N}`)+
-   '<p class="barCallout '+(balanced?'':'bad')+'">'+expression+(balanced?(roundedZero?' = 0':' ≈ 0'):' ≠ 0')+' kN '+(balanced?'✔':'✘')+'</p>';
+   table(['Element','Strain','Stress (MPa)','Force (kN)','State'],els.map(e=>[e.i+1,fmt(e.strain),tip(stressText(e.stress),stressEq(e)),tip(forceText(e.force),T`N=${fmt(e.A)}(${fmt(e.stress)})\approx ${forceText(e.force)}\ \mathrm{kN}`),state(e)])));
+ const terms=[...F.filter(Boolean),...fixed.map(i=>R[i])];
+ const expression=terms.map((v,i)=>(v<0?' − ':i?' + ':'')+forceText(Math.abs(v))).join('');
+ const roundedZero=terms.reduce((s,v)=>s+Math.round(v),0)===0;
+ const whole=terms.map(v=>Math.round(v/1000));
+ const roundedCheck=balanced&&whole.some(Boolean)&&whole.reduce((s,x)=>s+x,0)===0&&terms.some(v=>v%1000!==0)
+   ?eq(whole.map((v,i)=>(v<0?'-':i?'+':'')+Math.abs(v)).join('')+'=0\\ \\mathrm{kN}\\quad\\text{(rounded)}'):'';
+
+ steps.push(eq(T`\sum F_x=\sum_i P_i+\sum_{i\in S}R_i\approx ${sci(residual)}\ \mathrm N`)+
+   eq(T`|\sum F_x|=${compact(Math.abs(residual))}\ \mathrm N\ ${tolerance===0?'=':balanced?'<':'\\ge'}\ ${fmt(tolerance)}\ \mathrm N`)+
+   roundedCheck+'<p class="barCallout '+(balanced?'':'bad')+'">'+expression+(balanced?(roundedZero?' = 0':' ≈ 0'):' ≠ 0')+' kN '+(balanced?'✔':'✘ Warning: equilibrium error exceeds the allowed tolerance.')+'</p>');
  $('steps').className='';
  $('steps').innerHTML=barTitles().map((title,i)=>step(title,i,steps[i],instant)).join('');
  $('all').disabled=instant;
  const top=els.reduce((a,b)=>Math.abs(a.stress)>=Math.abs(b.stress)?a:b);
  const card=(title,v,formula)=>'<div>'+title+'<strong>'+tip(v,formula)+'</strong></div>';
- const qi=Math.abs(q[1])>0&&Math.abs(q[1])<1e-4?float(q[1]):q[1].toFixed(4);
+ const qi=qText(q[1]);
  $('results').innerHTML='<div class="cards axialCards">'+card('q₂ · displacement',qi+' mm',qTip(1))+
-   card('Max |stress|',float(Math.abs(top.stress))+' MPa',stressEq(top))+
-   [0,n].map(i=>card('R'+(i+1)+(i?' · right':' · left'),float(R[i]/1000)+' kN',reactionEq(i))).join('')+
+   card('Max |stress|',Math.abs(top.stress).toFixed(2)+' MPa',stressEq(top))+
+   [0,n].map(i=>card('R'+(i+1)+(i?' · right':' · left'),forceText(R[i])+' kN',reactionEq(i))).join('')+
    '</div><section><div class="head row"><h2>'+icon('chart')+'Axial results</h2></div><div id="graph"></div></section>'+
    '<section><div class="head row"><h2>'+icon('diagram')+'Deformed bar</h2><button id="replay">'+icon('reset')+'Replay</button></div><div id="shape" class="barShape"></div>'+
-   '<div class="pad row wrap"><label>Scale <input id="scale" type="range" min="1" max="150" value="100"> <output id="factor"></output></label><div class="legend small">Displacement (mm)<div class="scale"></div><div class="row"><span>'+float(Math.min(...q))+'</span><span>'+float(Math.max(...q))+'</span></div></div></div></section>';
+   '<div class="pad row wrap"><label>Scale <input id="scale" type="range" min="1" max="150" value="100"> <output id="factor"></output></label><div class="legend small">Displacement (mm)<div class="scale"></div><div class="row"><span>'+qText(Math.min(...q))+'</span><span>'+qText(Math.max(...q))+'</span></div></div></div></section>';
  barPlots(r,qTip,stressEq);barAnimation(r)
 }
 function show(r,instant){
@@ -705,10 +757,10 @@ function barPlots({q,X,els},qTip,stressEq){
  const g=$('graph');
  if(!window.Plotly){g.style.height='auto';g.textContent='Reconnect to the internet and reload to display the charts.';return}
  const blue='#175fe9',force=els.flatMap(e=>[e.force/1000,e.force/1000]);
- const displacement={x:X,y:q,mode:'lines+markers',line:{color:blue,width:3},fill:'tozeroy',fillcolor:'#175fe912',hovertemplate:'%{x} mm · %{y:.4g} mm<extra></extra>'};
- const stress={type:'bar',x:els.map(e=>e.i+1),y:els.map(e=>e.stress),xaxis:'x2',yaxis:'y2',marker:{color:els.map(e=>e.stress<0?loadRed:blue)},width:.54,text:els.map(e=>String(+e.stress.toPrecision(4))),textposition:'outside',hovertemplate:'Element %{x} · %{y:.4g} MPa<extra></extra>'};
+ const displacement={x:X,y:q,mode:'lines+markers',line:{color:blue,width:3},fill:'tozeroy',fillcolor:'#175fe912',hovertemplate:'%{x} mm · %{y:.6f} mm<extra></extra>'};
+ const stress={type:'bar',x:els.map(e=>e.i+1),y:els.map(e=>e.stress),xaxis:'x2',yaxis:'y2',marker:{color:els.map(e=>e.stress<0?loadRed:blue)},width:.54,text:els.map(e=>e.stress.toFixed(2)),textposition:'outside',hovertemplate:'Element %{x} · %{y:.2f} MPa<extra></extra>'};
  const low=Math.min(0,...stress.y),high=Math.max(0,...stress.y),pad=(high-low||1)*.28;
- const axial={x:els.flatMap(e=>[X[e.i],X[e.j]]),y:force,xaxis:'x3',yaxis:'y3',mode:'lines',line:{color:blue,width:3,simplify:false},hovertemplate:'%{x} mm · %{y:.4g} kN<extra></extra>'};
+ const axial={x:els.flatMap(e=>[X[e.i],X[e.j]]),y:force,xaxis:'x3',yaxis:'y3',mode:'lines',line:{color:blue,width:3,simplify:false},hovertemplate:'%{x} mm · %{y:.3f} kN<extra></extra>'};
  const axis={gridcolor:'#e5edf6',zerolinecolor:grey,automargin:true};
  const layout={margin:{t:42,b:48,l:74,r:30},font:{family:'Segoe UI,Arial',color:ink,size:14},showlegend:false,hovermode:'closest',
   xaxis:{...axis,anchor:'y',range:[0,X.at(-1)],title:'Position (mm)'},yaxis:{...axis,domain:[.76,1],rangemode:'tozero',title:'Displacement (mm)'},
@@ -880,6 +932,46 @@ function extract(){
 $('extract').onclick=extract;
 $('start').onclick=()=>{if(dirty&&!extract())return;started=true;update(false)};
 $('all').onclick=()=>{document.querySelectorAll('.fade').forEach(el=>el.classList.remove('fade'));$('all').disabled=true};
+function axialSelfTest(){
+ let passed=true;
+ function test(label,actual,expected,limit=Math.abs(expected)*0.001){
+   const ok=Number.isFinite(actual)&&Math.abs(actual-expected)<=limit;
+   console.log('[FEMora axial] '+(ok?'PASS ':'FAIL ')+label,{actual,expected,limit});
+   passed=passed&&ok;
+ }
+ try{
+   const r=solve(samples.bar);
+   const {K,F,C,q,R,els,system}=r;
+   const stiffness=1e5*3.3333;
+   els.forEach((e,i)=>test('k'+(i+1)+' (N/mm)',e.k0,stiffness));
+   const global=[[3.3333,-3.3333,0],[-3.3333,6.6667,-3.3333],[0,-3.3333,3.3333]];
+   const modified=[[66670,-3.3333,0],[-3.3333,6.6667,-3.3333],[0,-3.3333,66670]];
+   for(let i=0;i<3;i++){
+     for(let j=0;j<3;j++){
+       test('K'+(i+1)+(j+1),K[i][j],global[i][j]*1e5);
+       test('Kmod'+(i+1)+(j+1),system.lhs[i][j],modified[i][j]*1e5);
+     }
+     test('F'+(i+1)+' (N)',F[i],[0,60000,0][i]);
+     test('Fmod'+(i+1)+' (N)',system.rhs[i],[0,60000,8e8][i]);
+   }
+   test('Free end (mm)',r.trial.q[2],0.18);
+   test('Gap closed',Number(r.closed),1);
+   test('a3 (mm)',r.targets[2],0.12);
+   test('C (N/mm)',C,6.6667e9);
+   [7.50e-6,0.150005,0.120002].forEach((v,i)=>test('q'+(i+1)+' (mm)',q[i],v));
+   test('Stress 1 (MPa)',els[0].stress,200);
+   test('Stress 2 (MPa)',els[1].stress,-40);
+   test('R1 (kN)',R[0]/1000,-49.999);
+   test('R3 (kN)',R[2]/1000,-10.001);
+   test('Equilibrium residual (N)',r.residual,0,0.001*60000);
+   test('Equilibrium check',Number(r.balanced),1);
+ }catch(error){
+   console.error('[FEMora axial] FAIL sample solve',error);
+   return false
+ }
+ return passed
+}
+axialSelfTest();
 load('bar')
 </script>
 </body></html>
