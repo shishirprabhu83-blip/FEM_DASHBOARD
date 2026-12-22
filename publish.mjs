@@ -17,11 +17,13 @@ for (const page of [home, solver]) {
 const engine = solver.split('<script id="engine">')[1].split('</script>')[0];
 assert.equal(engine.split('// BEGIN axialSolver.js\n')[1].split('// END axialSolver.js')[0],
   read('axialSolver.js'), 'Embedded solver must match axialSolver.js');
+assert.equal(engine.split('// BEGIN beamSolver.js\n')[1].split('// END beamSolver.js')[0],
+  read('beamSolver.js'), 'Embedded solver must match beamSolver.js');
 const samples = solver.split('const samples=')[1].split(';')[0];
-const { solve, convertInputs, bar, beam, truss, testAxial, runAxialTests } = runInNewContext(engine + '\n({solve, convertInputs, testAxial, runAxialTests, ...' + samples + '})');
+const { solve, convertInputs, bar, beam, truss, testAxial, runAxialTests, runAllTests } = runInNewContext(engine + '\n({solve, convertInputs, testAxial, runAxialTests, runAllTests, ...' + samples + '})');
 assert(testAxial());
-const failedTests = runAxialTests().filter(r => !r.pass);
-assert.equal(failedTests.length, 0, 'Axial tests failed (run node test.js): ' + failedTests.map(r => r.test + ' / ' + r.name).join('; '));
+const failedTests = runAllTests().filter(r => !r.pass);
+assert.equal(failedTests.length, 0, 'Tests failed (run node test.js): ' + failedTests.map(r => r.test + ' / ' + r.name).join('; '));
 function check(actual, expected) {
   assert(Math.abs(actual - expected) < 1e-7, 'Expected ' + expected + ', got ' + actual);
 }

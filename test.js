@@ -1,5 +1,5 @@
 // FEMora test runner. Usage: node test.js
-// Runs the axial tests that live in solver.html (runAxialTests), so the page
+// Runs the axial and beam tests that live in solver.html (runAllTests), so the page
 // and this script always test the same code. Exit code 1 if anything fails.
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
@@ -8,7 +8,7 @@ const { runInNewContext } = require('node:vm');
 const html = readFileSync(join(__dirname, 'solver.html'), 'utf8').replaceAll('\r\n', '\n');
 const engine = html.split('<script id="engine">')[1].split('</script>')[0];
 const sandbox = { console: { log() {}, error() {} } };
-const results = runInNewContext(engine + '\nrunAxialTests()', sandbox);
+const results = runInNewContext(engine + '\nrunAllTests()', sandbox);
 
 const show = v => typeof v === 'number' ? String(+v.toPrecision(10)) : String(v);
 let group = '', failed = 0;

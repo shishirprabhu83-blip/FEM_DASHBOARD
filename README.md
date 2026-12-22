@@ -8,6 +8,12 @@ FEMora is a Finite Element Method course project from the Department of Mechanic
 
 Choose a tab, load a sample or paste a question and select **Extract Values**. Check the extracted units, supports and loads before selecting **Start Solver**. Edit the highlighted values to recalculate the solution, reactions and deformed shape.
 
+### Beams
+
+Select the **Beam** tab, choose an example or paste a question, then select **Extract Values**. FEMora reads spans (`l1 = l2 = 4 m`, `AB = 3 m`, `two spans of 4 m`), supports (fixed, pinned, roller, simply supported, cantilever), UDLs on a span, the whole beam or part of it, point loads and moments. It also reads E with I, EI, or b and h for a rectangular section. A point load or partial UDL adds a node at its position. Values keep the number and unit written in the question. Missing values are red and the solver waits for them. A material name sets an assumed E, shown in orange.
+
+`beamSolver.js` is the beam solver (Euler–Bernoulli elements, elimination method, kN and m). The same source is embedded in `solver.html` between the `BEGIN beamSolver.js` and `END beamSolver.js` markers. `beamInputs()` converts the question units to kN, m, kN/m² and m⁴ just before solving. The steps follow the notebook order, from unit conversion to the equilibrium check.
+
 ### Axial bars with a rigid stop
 
 The left end is fixed. Choose a free end (**None**), a second fixed support or a rigid wall with a nonnegative gap. Positive loads act to the right. Set the length, area and modulus for each element, or edit a shared value in the diagram. Editing the total length rescales all segments proportionally.
@@ -30,7 +36,7 @@ The original `FEM.html` is also included for standalone use with its optional lo
 node test.js
 ```
 
-This prints PASS or FAIL for every check and exits with code 1 if any check fails. It runs `testAxial()` and the four axial test cases: the gap problem, aluminium and steel with both ends fixed, the gap problem in mixed units, and a question with missing values. The same tests run in the browser from the **Run tests** button in the solver header. The test cases live in `solver.html` (`axialTestCases`), so the page and the script always test the same code. Each check must be within 0.1 % of the expected value.
+This prints PASS or FAIL for every check and exits with code 1 if any check fails. It runs `testAxial()`, `testBeam()`, the four axial test cases and eight beam test cases. The beam cases are the class question, a simply supported UDL, a cantilever tip load, the class question in other units, a point load, a partial UDL, an end moment and a question with missing values. The same tests run in the browser from the **Run tests** button in the solver header. The test cases live in `solver.html` (`axialTestCases` and `beamTestCases`), so the page and the script always test the same code. Each check must be within 0.1 % of the expected value.
 
 ## Publish updates
 
@@ -38,12 +44,12 @@ GitHub Pages publishes the `/docs` directory of the `main` branch. Edit the root
 
 ```shell
 node publish.mjs
-git add index.html solver.html axialSolver.js test.js docs
+git add index.html solver.html axialSolver.js beamSolver.js test.js docs
 git commit -m "Update FEMora"
 git push origin main
 ```
 
-The script runs the same axial tests as `node test.js` and checks navigation, syntax, sample calculations, conversions and axial boundary cases before copying the pages into `docs/`. If the axial solver changes, keep the block between the `BEGIN axialSolver.js` and `END axialSolver.js` markers identical to the source file. The script checks this match and requires no npm packages.
+The script runs the same axial tests as `node test.js` and checks navigation, syntax, sample calculations, conversions and axial boundary cases before copying the pages into `docs/`. If a solver changes, keep its embedded block in `solver.html` identical to `axialSolver.js` or `beamSolver.js`. The script checks this match and requires no npm packages.
 
 | Sample | Reference results |
 | --- | --- |
