@@ -24,18 +24,26 @@ Open `index.html` in a browser. Keep `solver.html` beside it. Google Fonts, KaTe
 
 The original `FEM.html` is also included for standalone use with its optional local FastAPI entry point. The public site uses the JavaScript solver and requires no server-side computation.
 
+## Run the tests
+
+```shell
+node test.js
+```
+
+This prints PASS or FAIL for every check and exits with code 1 if any check fails. It runs `testAxial()` and the four axial test cases: the gap problem, aluminium and steel with both ends fixed, the gap problem in mixed units, and a question with missing values. The same tests run in the browser from the **Run tests** button in the solver header. The test cases live in `solver.html` (`axialTestCases`), so the page and the script always test the same code. Each check must be within 0.1 % of the expected value.
+
 ## Publish updates
 
 GitHub Pages publishes the `/docs` directory of the `main` branch. Edit the root `index.html` and `solver.html`, then run these commands from the repository root with Node.js installed.
 
 ```shell
 node publish.mjs
-git add index.html solver.html axialSolver.js docs
+git add index.html solver.html axialSolver.js test.js docs
 git commit -m "Update FEMora"
 git push origin main
 ```
 
-The script checks navigation, syntax, sample calculations, conversions and axial boundary cases before copying the pages into `docs/`. If the axial solver changes, keep the block between the `BEGIN axialSolver.js` and `END axialSolver.js` markers identical to the source file. The script checks this match and requires no npm packages.
+The script runs the same axial tests as `node test.js` and checks navigation, syntax, sample calculations, conversions and axial boundary cases before copying the pages into `docs/`. If the axial solver changes, keep the block between the `BEGIN axialSolver.js` and `END axialSolver.js` markers identical to the source file. The script checks this match and requires no npm packages.
 
 | Sample | Reference results |
 | --- | --- |

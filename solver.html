@@ -73,6 +73,12 @@ th{font-size:13px;font-weight:600;background:#f5f8fc;color:var(--mut);white-spac
 .displayUnits{display:flex;gap:12px;flex-wrap:wrap;justify-content:flex-end;color:var(--mut);font-size:13px;margin:0 0 12px}
 .verifiedAxial{display:inline-block;padding:3px 8px;background:#e6f7ee;color:#14653c;border-radius:6px;font-size:12px}
 .verifiedAxial.fail{color:#a72832;background:#ffe7e8}
+#testReport{width:min(94vw,900px);max-height:86vh;border:1px solid var(--line);border-radius:12px;padding:18px}
+#testReport::backdrop{background:#15253f66}
+#testReport table{width:100%;border-collapse:collapse;font-size:13px;margin-top:12px}
+#testReport td,#testReport th{padding:5px 8px;border-bottom:1px solid var(--line);text-align:left}
+#testReport th[colspan]{background:var(--ice);color:#154779}
+#testReport .pass{color:#14653c;font-weight:700}#testReport .fail{color:#a72832;font-weight:700}
 .barInputs table td,.barInputs table th{padding:7px 6px}
 .barBC{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .barBC label,.barPop label{display:grid;gap:4px;font-size:13px;color:var(--mut)}
@@ -101,13 +107,14 @@ th{font-size:13px;font-weight:600;background:#f5f8fc;color:var(--mut);white-spac
 @media(max-width:1180px){.cards.axialCards{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(prefers-reduced-motion:reduce){.fade{animation:none}}
 </style></head><body>
-<header><div><h1><a class="home" href="index.html" aria-label="FEMora home" title="Back to FEMora"><svg viewBox="0 0 40 40"><rect width="40" height="40" rx="11" fill="#175fe9"/><path d="M8 28L19 10L32 28H8L26 20M19 10V28" stroke="white" stroke-width="1.7" fill="none"/><g fill="white"><circle cx="8" cy="28" r="3"/><circle cx="19" cy="10" r="3"/><circle cx="32" cy="28" r="3"/></g></svg>FEMora Solver</a></h1><nav></nav><span class="status"><i class="dot"></i><span id="mode"></span></span></div></header>
+<header><div><h1><a class="home" href="index.html" aria-label="FEMora home" title="Back to FEMora"><svg viewBox="0 0 40 40"><rect width="40" height="40" rx="11" fill="#175fe9"/><path d="M8 28L19 10L32 28H8L26 20M19 10V28" stroke="white" stroke-width="1.7" fill="none"/><g fill="white"><circle cx="8" cy="28" r="3"/><circle cx="19" cy="10" r="3"/><circle cx="32" cy="28" r="3"/></g></svg>FEMora Solver</a></h1><nav></nav><button class="outline" id="runTests" title="Run the axial test cases">Run tests</button><span class="status"><i class="dot"></i><span id="mode"></span></span></div></header>
 <main><aside><section><div class="row head"><h2><i data-icon="file"></i>Problem input</h2><button class="link" id="sample"><i data-icon="reset"></i>Load Sample Question</button></div>
 <div class="pad"><select id="examples" aria-label="Load Example"></select><div id="question" role="textbox" aria-label="Problem statement" contenteditable="plaintext-only"></div><button class="outline" id="extract"><i data-icon="wand"></i>Extract Values</button><div id="notice" class="small" role="status"></div></div>
 <div id="understood" hidden><strong>I understood:</strong> <span id="summaryText"></span></div><div id="editor" class="pad"></div></section></aside>
 <div id="right"><div id="error" role="alert"></div><section><div class="row head"><h2><i data-icon="diagram"></i>Problem diagram</h2><span class="badge" id="model"></span></div><div id="drawing"></div><div id="params"></div></section>
 <section><div class="head row"><h2><i data-icon="list"></i>Step-by-step solution</h2><div class="actions"><button id="all">Show All</button><button class="primary" id="start"><i data-icon="play"></i>Start Solver</button></div></div><div id="requested"></div><div id="steps"></div></section>
 <div id="results"></div></div></main><div id="pop" hidden></div>
+<dialog id="testReport" aria-label="Test results"><div class="row"><h2 id="testSummary"></h2><button id="closeTests">Close</button></div><div id="testTable" class="scroll"></div></dialog>
 <script id="engine">
 // BEGIN axialSolver.js
 // FEMora axial bar solver. Inputs: mm, mm², GPa, kN. Results: mm, MPa, N.
@@ -670,6 +677,73 @@ function solve(d,preview=false){
  let result={q,R,F,K,els,X,free,fixed,plots,EI};
  JSON.stringify(result,(k,v)=>{if(typeof v==='number')check(Number.isFinite(v),'Check for missing or excessively large values.');return v});return result
 }
+// Axial acceptance tests, shared by `node test.js` and the Run tests button.
+// Each question goes through the same path as the page: parse, check, solve.
+const axialTestCases=[
+ {name:'Test 1 · Gap at the right wall',question:()=>barExamples[0][1],expect:{
+   u1:7.50e-6,u2:0.150005,u3:0.120002,Fmod1:0,Fmod2:60000,Fmod3:8.0e8,
+   sigma1:200.00,sigma2:-40.00,R1:-49.999,R3:-10.001}},
+ {name:'Test 2 · Aluminium and steel, both ends fixed',question:()=>barExamples[1][1],expect:{
+   u2:0.260417,sigma1:72.92,sigma2:-208.33,R1:-175.0,R3:-125.0}},
+ {name:'Test 2 · Same bar by the penalty method',question:()=>barExamples[1][1].replace('Use elimination.','Use the penalty method.'),expect:{
+   u2:0.260417,sigma1:72.92,sigma2:-208.33,R1:-175.0,R3:-125.0}},
+ {name:'Test 3 · Mixed units',question:()=>barExamples[2][1],expect:{
+   u1:7.50e-6,u2:0.150005,u3:0.120002,Fmod1:0,Fmod2:60000,Fmod3:8.0e8,
+   sigma1:200.00,sigma2:-40.00,R1:-49.999,R3:-10.001},
+  shown:{'segments.0.L':'0.15 m','segments.1.L':'0.15 m','segments.0.A':'2.5 cm²','segments.1.A':'2.5 cm²',
+   'segments.0.E':'200000 MPa','segments.1.E':'200000 MPa','loads.0.P':'60000 N','gap':'0.012 cm'}},
+ {name:'Test 4 · Missing figure data',question:()=>barExamples[3][1],missing:['A₁','A₂','P'],assumedE:[70,200]},
+ {name:'Test 4 · Short wording, no numbers',question:()=>'aluminium and steel bar, both ends fixed, load P at junction',
+  missing:['L₁','A₁','L₂','A₂','P'],assumedE:[70,200]}
+];
+function runAxialTests(){
+ const results=[];
+ const add=(test,name,pass,actual,expected)=>results.push({test,name,pass:!!pass,actual,expected});
+ // Within 0.1 % of the expected value; an expected zero must be zero to roundoff.
+ const close=(a,e)=>Number.isFinite(a)&&Math.abs(a-e)<=(e===0?1e-6:Math.abs(e)*0.001);
+ const logged=[],log=console.log;
+ console.log=(...args)=>{if(String(args[0]).startsWith('[FEMora axial]'))logged.push(args);else log(...args)};
+ let self=false;
+ try{self=testAxial()}finally{console.log=log}
+ for(const [line,data] of logged)add('testAxial()',line.replace(/^\[FEMora axial\] (PASS|FAIL) /,''),line.includes('] PASS'),data?.actual,data?.expected);
+ add('testAxial()','Overall result',self,self,true);
+ const pick={u:r=>r.q,Fmod:r=>r.Fmod,sigma:r=>r.stress,R:r=>r.reactions.map(x=>x/1000)};
+ const units={u:'mm',Fmod:'N',sigma:'MPa',R:'kN'};
+ for(const t of axialTestCases){
+   try{
+     const model=parseAxialQuestion(t.question());
+     const issues=barIssues(model);
+     if(t.missing){
+       const found=(issues.match(/Values missing from the question: ([^.]*)\./)?.[1]||'').split(', ').filter(Boolean);
+       add(t.name,'Values missing',found.join(', ')===t.missing.join(', '),found.join(', ')||'(none)',t.missing.join(', '));
+       let waited=false;
+       try{runAxial(model)}catch(e){waited=/Values missing/.test(e.message)}
+       add(t.name,'Solver waits for the values',waited,waited?'waits':'solved anyway','waits');
+       t.assumedE.forEach((E,i)=>add(t.name,'E'+(i+1)+' assumed from material (GPa)',
+         model.segments[i]?.assumed&&model.segments[i].E===E,model.segments[i]?.E,E));
+       continue
+     }
+     add(t.name,'No missing values or units',issues==='',issues||'(none)','(none)');
+     const r=runAxial(model);
+     for(const [key,expected] of Object.entries(t.expect)){
+       const [,kind,i]=key.match(/^([a-zA-Z]+)(\d+)$/);
+       const actual=pick[kind](r)[i-1];
+       add(t.name,key+' ('+units[kind]+')',close(actual,expected),actual,expected)
+     }
+     add(t.name,'Equilibrium check',r.ok,r.ok,true);
+     if(t.shown){
+       const cv=convertInputs(model);
+       for(const [k,expected] of Object.entries(t.shown)){
+         const [f,base]=k==='gap'?[null,model.gap]:k.startsWith('loads')?[null,model.loads[0].P]:[k.split('.')[2],null];
+         const v=f?model.segments[k.split('.')[1]][f]:base;
+         const actual=cv.value(k,v)+' '+cv.unit(k);
+         add(t.name,'Shown as written: '+k,actual===expected,actual,expected)
+       }
+     }
+   }catch(e){add(t.name,'Runs without error',false,e.message,'no error')}
+ }
+ return results
+}
 </script>
 <script>
 'use strict';
@@ -1013,7 +1087,7 @@ function mapping(n){
  return (x,y)=>[410+(x-(a+b)/2)*scale,170-(y-(c+e)/2)*scale]
 }
 
-const graphite='#252e3b',dimBlue='#195dbb',loadRed='#c93131';
+const graphite='#252e3b',dimBlue='#195dbb',loadRed='#c93131',missingRed='#b21f26';
 function steelWall(x,y,side,id,height=142){
  return '<g transform="translate('+x+' '+y+') scale('+side+' 1)">'+
   rect(-23,-height/2,23,height,'url(#'+id+')')+line(0,-height/2,0,height/2,graphite,5)+'</g>'
@@ -1051,12 +1125,12 @@ function barDiagram(){
    s+=txt(cx,31,raw.material||'Segment '+(j+1),17,graphite);
    const size=('D'in raw?'d':'A')+' = '+show(dimKey)+('D'in raw&&e.A&&unit(dimKey)?' · A = '+num(e.A)+' mm²':'');
    s+=label(cx,59,dimKey,size,raw.D==null&&raw.A==null?'#b21f26':graphite,17,194);
-   s+=label(cx,86,key+'E','E = '+show(key+'E')+(raw.assumed?' (assumed)':''),raw.assumed?'#af5405':graphite,17,194);
+   s+=label(cx,86,key+'E','E = '+show(key+'E')+(raw.assumed?' (assumed)':''),raw.assumed?'#af5405':(raw.E===undefined?d.E:raw.E)==null?missingRed:graphite,17,194);
    s+=rect(x,y-h/2,w,h,fill,graphite);
    const cy=h<42?y+45:y;
    s+='<g data-key="element.'+(j+1)+'">'+circle(cx,cy,17,'white',graphite)+txt(cx,cy,i+1,17,graphite)+'</g>';
    const k=key+'L',length=e.L===raw.L?show(k):value(k,e.L)+' '+(unit(k)||'unit?');
-   s+=dim(x,X[i+1],y+95)+label(cx,y+76,k,length,dimBlue,18,w-5)
+   s+=dim(x,X[i+1],y+95)+label(cx,y+76,k,length,raw.L==null?missingRed:dimBlue,18,w-5)
  });
  X.forEach((x,i)=>{
    const atWall=i===0&&d.left!=='None'&&!leftGap||i===n&&['Fixed','Prescribed'].includes(d.right);
@@ -1079,7 +1153,7 @@ function barDiagram(){
  if(hasGap){
    const a=leftGap?wallAt:end;
    s+=tick(wallAt,y+74,y+103)+dim(a,a+gapSize,y+95);
-   s+=label(a+gapSize/2,y+119,'gap',show('gap'),dimBlue,17,142)
+   s+=label(a+gapSize/2,y+119,'gap',show('gap'),d.gap==null?missingRed:dimBlue,17,142)
  }
  s+=dim(X[0],end,y+155)+label((X[0]+end)/2,y+136,'total',lengthsKnown?value('total',total)+' '+unit('total'):'Total length ?',dimBlue,19);
  $('drawing').className='textbook';
@@ -1124,7 +1198,7 @@ const tex=x=>num(x).replace(/e([+-]?\d+)/,'\\times10^{$1}'),vec=a=>'\\begin{Bmat
 function math(s){return window.katex?katex.renderToString(s,{throwOnError:false,displayMode:true,strict:false,maxExpand:50000}):s}
 const eq=s=>'<div class="eq">'+math(s)+'</div>',tip=(v,s)=>'<span tabindex="0" data-tip="'+(tips.push(s)-1)+'">'+v+'</span>',peak=a=>a.reduce((p,r)=>Math.abs(r[1])>Math.abs(p[1])?r:p);
 function barTitles(){
- return ['Given data and element stiffness','Global stiffness matrix','Applied load vector','Gap check',
+ return ['Unit conversions','Given data and element stiffness','Global stiffness matrix','Applied load vector','Gap check',
    ...(d.method==='Penalty'?['Penalty constant','Modified stiffness matrix','Modified {F}']:['Elimination method']),
    'Nodal displacements','Support reactions','Element strains and stresses','Equilibrium check']
 }
@@ -1188,7 +1262,9 @@ function outputSelectors(){
 }
 function showBar(r,instant,redisplay=false){
  cachedAxial=r;tips=[];
- const {q,K,F,C,Kmod,Fmod,els,system,trial,closed,targets,fixed,reactions,stress,strain,steps}=r;
+ const {q,K,F,C,Kmod,Fmod,els,system,trial,closed,targets,fixed,reactions,stress,strain}=r;
+ // Unit conversions are shown first, before any FEM step.
+ const steps=[{kind:'units',title:'Unit conversions'},...r.steps];
  const T=String.raw,n=q.length-1;
  const {force:fu,stress:su,displacement:du}=axialUnits;
  const fmt=x=>String(+x.toPrecision(12)).replace(/e\+?(-?\d+)/,'\\times10^{$1}');
@@ -1234,7 +1310,12 @@ function showBar(r,instant,redisplay=false){
  const prescribed=()=>eq(fixed.map(i=>T`a_{${i+1}}=${fmt(targets[i])}\ \mathrm{mm}`).join(',\\quad '));
  function renderStep({kind}){
    switch(kind){
-    case 'elements':return givenBar()+'<p id="inputConversions">'+conversionLines()+'</p>'+
+    case 'units':{
+      const lines=conversionLines();
+      return '<p>The solver works in mm, mm², N/mm² and N. Values are shown as written in the question and converted here.</p>'+
+        '<p id="inputConversions">'+(lines||'All values are already in mm, mm², N/mm² and N.')+'</p>'
+    }
+    case 'elements':return givenBar()+
       eq(T`k_e=\frac{A_e E_e}{L_e},\qquad [k]^{(e)}=k_e\begin{bmatrix}1&-1\\-1&1\end{bmatrix}`)+
       els.map((e,i)=>eq(T`k_{${i+1}}=\frac{${fmt(e.A)}\times ${fmt(e.E)}}{${fmt(e.L)}}\approx ${sci(r.k[i])}\ \mathrm{N/mm}`)).join('');
     case 'global':return eq(T`K=\sum_e T_e^T[k]^{(e)}T_e\approx 10^5\times${matrix(K,1e5)}\ \mathrm{N/mm}`);
@@ -1539,6 +1620,21 @@ $('extract').onclick=extract;
 $('start').onclick=()=>{if(dirty){if(!extract())return}started=true;update(false)};
 $('all').onclick=()=>{document.querySelectorAll('.fade').forEach(el=>el.classList.remove('fade'));$('all').disabled=true};
 const axialVerified=testAxial();
+$('runTests').onclick=()=>{
+ const results=runAxialTests(),failed=results.filter(r=>!r.pass).length;
+ const show=v=>typeof v==='number'?String(+v.toPrecision(10)):String(v);
+ const esc=s=>show(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'})[c]);
+ let group='',rows='';
+ for(const r of results){
+   if(r.test!==group)rows+='<tr><th colspan="4">'+esc(group=r.test)+'</th></tr>';
+   rows+='<tr><td class="'+(r.pass?'pass':'fail')+'">'+(r.pass?'PASS':'FAIL')+'</td><td>'+esc(r.name)+'</td><td>'+esc(r.actual)+'</td><td>'+esc(r.expected)+'</td></tr>'
+ }
+ $('testSummary').textContent=failed?failed+' of '+results.length+' checks failed':'All '+results.length+' checks passed';
+ $('testSummary').className=failed?'fail':'pass';
+ $('testTable').innerHTML='<table><thead><tr><th>Result</th><th>Check</th><th>Got</th><th>Expected</th></tr></thead><tbody>'+rows+'</tbody></table>';
+ $('testReport').showModal()
+};
+$('closeTests').onclick=()=>$('testReport').close();
 load('bar')
 </script>
 </body></html>
