@@ -30,6 +30,10 @@ Each input has its own unit selector. The solver accepts lengths in mm, areas in
 
 `axialSolver.js` contains the axial calculations and the sample self-test. The same source is embedded in `solver.html`, so the browser does not need a separate JavaScript file. On page load, the verification badge reports the sample test result. The console shows individual checks.
 
+### Learn & Explore
+
+After **Start Solver**, a **Learn & Explore** panel appears below the answers in all three modules. Every input has a number box, a unit selector, a slider from 0.25× to 3× of its original value and a ↺ reset. Any change rewrites the question with the new value highlighted, redraws the diagram and runs the same solver again, so the steps, graphs and cards update. The panel shows a before → after table (red when a stress or deflection grows, green when it falls), a sentence built only from the numbers, and the original result as a faint dashed ghost on the graphs and deformed shape. You can save up to five versions and compare them side by side. **I want an answer of…** finds the input value that gives a target answer by bisection on the existing solver, from 0.01× to 100× of the original value. An invalid change shows the error and keeps the last valid answer greyed out. The panel never changes solver code; it only calls the solvers again.
+
 ## Run locally
 
 Open `index.html` in a browser. Keep `solver.html` beside it. Google Fonts, KaTeX and Plotly load from CDNs, so full rendering needs internet access. The campus photo and logo are embedded.
@@ -42,7 +46,7 @@ The original `FEM.html` is also included for standalone use with its optional lo
 node test.js
 ```
 
-This prints PASS or FAIL for every check and exits with code 1 if any check fails. It runs `testAxial()`, `testBeam()`, `testTruss()`, the four axial test cases, eight beam test cases and seven truss test cases. The beam cases are the class question, a simply supported UDL, a cantilever tip load, the class question in other units, a point load, a partial UDL, an end moment and a question with missing values. The truss cases are the class 3-bar truss (from the figure description and from coordinates), a two-bar bracket, the class question in m, cm², GPa and N, an equilateral truss with a horizontal load, an inclined load and a question with missing values. The same tests run in the browser from the **Run tests** button in the solver header. The test cases live in `solver.html` (`axialTestCases`, `beamTestCases` and `trussTestCases`), so the page and the script always test the same code. Each check must be within 0.1 % of the expected value.
+This prints PASS or FAIL for every check and exits with code 1 if any check fails. It runs `testAxial()`, `testBeam()`, `testTruss()`, the four axial test cases, eight beam test cases and seven truss test cases, plus the Learn & Explore checks (value changes, reverse target, reset and ghost data). In the browser, **Run tests** also runs the Explore page checks. The beam cases are the class question, a simply supported UDL, a cantilever tip load, the class question in other units, a point load, a partial UDL, an end moment and a question with missing values. The truss cases are the class 3-bar truss (from the figure description and from coordinates), a two-bar bracket, the class question in m, cm², GPa and N, an equilateral truss with a horizontal load, an inclined load and a question with missing values. The same tests run in the browser from the **Run tests** button in the solver header. The test cases live in `solver.html` (`axialTestCases`, `beamTestCases` and `trussTestCases`), so the page and the script always test the same code. Each check must be within 0.1 % of the expected value.
 
 ## Publish updates
 
