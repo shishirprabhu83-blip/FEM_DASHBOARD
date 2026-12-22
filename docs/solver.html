@@ -50,6 +50,15 @@ th{font-size:13px;font-weight:600;background:#f5f8fc;color:var(--mut);white-spac
 .barInputs .row.block input{width:76px;border:1px solid #bdd4f7;padding:5px 8px}
 .barInputs .row.block h3{margin:0}
 .barInputs input{min-width:0}
+.barInputs .unitField{display:flex;align-items:center;gap:3px;flex-wrap:wrap}
+.unitField input{flex:1 1 50px;appearance:textfield;-moz-appearance:textfield}
+.unitField input[data-wide]{flex-basis:100%}
+.unitField input::-webkit-inner-spin-button{display:none}
+.unitField select,.displayUnits select{min-width:0;width:auto;font-size:12px;padding:4px 2px;color:var(--mut);border:1px solid var(--line)}
+.unitField select{max-width:62px}
+.displayUnits{display:flex;gap:12px;flex-wrap:wrap;justify-content:flex-end;color:var(--mut);font-size:13px;margin:0 0 12px}
+.verifiedAxial{display:inline-block;padding:3px 8px;background:#e6f7ee;color:#14653c;border-radius:6px;font-size:12px}
+.verifiedAxial.fail{color:#a72832;background:#ffe7e8}
 .barInputs table td,.barInputs table th{padding:7px 6px}
 .barBC{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .barBC label,.barPop label{display:grid;gap:4px;font-size:13px;color:var(--mut)}
@@ -86,27 +95,259 @@ th{font-size:13px;font-weight:600;background:#f5f8fc;color:var(--mut);white-spac
 <section><div class="head row"><h2><i data-icon="list"></i>Step-by-step solution</h2><div class="actions"><button id="all">Show All</button><button class="primary" id="start"><i data-icon="play"></i>Start Solver</button></div></div><div id="steps"></div></section>
 <div id="results"></div></div></main><div id="pop" hidden></div>
 <script id="engine">
-function solve(d,preview=false){
- const {type:t,E,segments:s,nodes:n,members:h,loads:p,supports:b,L}=d,a=t==='bar',beam=t==='beam',tr=t==='truss';
- const check=(ok,msg)=>{if(!ok)throw Error(msg)};
- check(a||beam||tr,'Unknown structure type.');
- for(let v of Object.values(d))if(Array.isArray(v)){check(v.length<=30,'Use up to 30 rows per table.');for(let row of v)for(let [key,x] of Object.entries(row))if(!['support','kind'].includes(key))check(Number.isFinite(x),'Enter a number for '+key+'.')}
- if(!a&&(!beam||d.EI==null))check(E>0&&Number.isFinite(E),'Enter a positive Young’s modulus E.');
- let X=[0],els=[],fixed=[],nd,EI;
- if(a){
- check(s.length,'Add at least one element.');
- check(d.count===undefined||d.count===s.length,'Enter a whole element count from 1 to 30.');
- check(['Gap','Fixed','None'].includes(d.right??'None'),'Choose the right support.');
- check(['Penalty','Elimination'].includes(d.method??'Elimination'),'Choose the boundary method.');
- if(d.right==='Gap')check(Number.isFinite(d.gap)&&d.gap>=0,'Enter a nonnegative gap in mm.');
- s.forEach(({A,L,E:mod=E},i)=>{
-   check(A>0&&L>0&&mod>0,'Element '+(i+1)+' needs positive length, area and E.');
-   X.push(X[i]+L);
-   check(Number.isFinite(X[i+1])&&X[i+1]>X[i],'Check the range of element lengths.');
-   els.push({i,j:i+1,A,L,E:mod*1000});
+// BEGIN axialSolver.js
+// FEMora axial bar solver. Inputs: mm, mm², GPa, kN. Results: mm, MPa, N.
+function solveAxialPenalty(elements, loads, supports, gap) {
+  return axialAnalysis(elements, loads, supports, gap, true);
+}
+
+function solveAxialElimination(elements, loads, supports, gap) {
+  return axialAnalysis(elements, loads, supports, gap, false);
+}
+
+function axialAnalysis(elements, loads, supports, gap, penalty) {
+  const n = elements.length + 1;
+  const ids = Array.from({length:n}, (_, i) => i);
+  const zeros = () => Array(n).fill(0);
+  const validNode = node => Number.isInteger(node) && node >= 1 && node <= n;
+  const requireValue = (condition, message) => { if (!condition) throw Error(message); };
+  requireValue(n >= 2 && n <= 31, 'Enter 1 to 30 elements.');
+  requireValue(loads.length > 0, 'Enter an axial load.');
+  requireValue(supports.length > 0, 'The bar needs a fixed support.');
+  const K = ids.map(zeros), F = zeros(), X = [0];
+  const els = elements.map(({L,A,E}, i) => {
+    requireValue([L,A,E].every(v => Number.isFinite(v) && v > 0),
+      'Element '+(i+1)+' needs positive L, A and E.');
+    const j = i+1, modulus = E*1000, k0 = A*modulus/L;
+    X.push(X[i]+L);
+    requireValue(X[j] > X[i] && Number.isFinite(X[j]) && Number.isFinite(k0) && k0 > 0,
+      'Check element dimensions and material values.');
+    K[i][i] += k0;
+    K[i][j] -= k0;
+    K[j][i] -= k0;
+    K[j][j] += k0;
+    return {i,j,L,A,E:modulus,k0};
+  });
+  const applied = loads.map(({node,P}) => {
+    requireValue(validNode(node), 'Load node must be an existing node number.');
+    requireValue(Number.isFinite(P), 'Enter a signed axial load.');
+    const force = P*1000;
+    F[node-1] += force;
+    return {node,force};
+  });
+  const fixed = [], targets = zeros();
+  for (const {node,a} of supports) {
+    requireValue(validNode(node) && !fixed.includes(node-1) && Number.isFinite(a),
+      'Check the support node and prescribed displacement.');
+    fixed.push(node-1);
+    targets[node-1] = a;
+  }
+
+  // Exact prescribed DOFs are eliminated before partial-pivot Gaussian elimination.
+  function solveSystem(matrix, vector, prescribed) {
+    const indices = ids.filter(i => !prescribed.includes(i));
+    const lhs = indices.map(i => indices.map(j => matrix[i][j]));
+    const rhs = indices.map(i => vector[i] -
+      prescribed.reduce((s,j) => s + matrix[i][j]*targets[j],0));
+    const upper = lhs.map((row,i) => [...row,rhs[i]]);
+    const size = indices.length;
+    const q = zeros();
+    for (const i of prescribed) q[i] = targets[i];
+    for (let i=0; i<size; i++) {
+      let pivot = i;
+      for (let j=i+1; j<size; j++)
+        if (Math.abs(upper[j][i]) > Math.abs(upper[pivot][i])) pivot = j;
+      [upper[i],upper[pivot]] = [upper[pivot],upper[i]];
+      const diag = upper[i][i];
+      requireValue(Number.isFinite(diag) && diag !== 0, 'Singular bar system. Check supports and stiffness.');
+      for (let j=i+1; j<size; j++) {
+        const factor = upper[j][i]/diag;
+        upper[j][i] = 0;
+        for (let c=i+1; c<=size; c++) upper[j][c] -= factor*upper[i][c];
+      }
+    }
+    for (let i=size-1; i>=0; i--) {
+      let b = upper[i][size];
+      for (let j=i+1; j<size; j++) b -= upper[i][j]*q[indices[j]];
+      q[indices[i]] = b/upper[i][i];
+    }
+    return {indices,lhs,rhs,upper,q};
+  }
+
+  let trial = null, closed = false;
+  if (gap != null) {
+    requireValue(validNode(gap.node) && !fixed.includes(gap.node-1) &&
+      Number.isFinite(gap.value) && gap.value >= 0, 'Enter a nonnegative gap at a free node.');
+    trial = solveSystem(K,F,fixed);
+    const freeEnd = trial.q[gap.node-1];
+    // Allow only roundoff at exact contact.
+    closed = freeEnd >= gap.value ||
+      Math.abs(freeEnd-gap.value) <= 16*Number.EPSILON*Math.max(Math.abs(freeEnd),gap.value);
+    if (closed) {
+      fixed.push(gap.node-1);
+      targets[gap.node-1] = gap.value;
+    }
+  }
+  const maxDiag = Math.max(...ids.map(i => Math.abs(K[i][i])));
+  const C = penalty ? maxDiag*1e4 : 0;
+  const Kmod = K.map(row => row.slice()), Fmod = F.slice();
+  if (penalty) {
+    for (const i of fixed) {
+      Kmod[i][i] += C;
+      Fmod[i] += C*targets[i];
+    }
+  }
+  const system = solveSystem(Kmod,Fmod,penalty ? [] : fixed);
+  const q = system.q;
+  const offsets = ids.map(i => q[i]-targets[i]);
+  const reactions = zeros();
+  for (const i of fixed) {
+    reactions[i] = penalty ? -C*offsets[i] :
+      K[i].reduce((sum,v,j) => sum+v*q[j],0)-F[i];
+  }
+  for (const e of els) {
+    const du = q[e.j]-q[e.i];
+    e.strain = du/e.L;
+    e.stress = e.E*du/e.L;
+    e.force = e.stress*e.A;
+  }
+  const residual = [...F,...reactions].reduce((s,v) => s+v,0);
+  const tolerance = 0.001*applied.reduce((s,l) => s+Math.abs(l.force),0);
+  const ok = tolerance === 0 ? residual === 0 : Math.abs(residual) < tolerance;
+  const k = els.map(e => e.k0);
+  const stress = els.map(e => e.stress), strain = els.map(e => e.strain);
+  const steps = [
+    {kind:'elements',title:'Given data and element stiffness'},
+    {kind:'global',title:'Global stiffness matrix'},
+    {kind:'loads',title:'Applied load vector'},
+    {kind:'gap',title:'Gap check'}
+  ];
+  if (penalty) steps.push(
+    {kind:'penalty',title:'Penalty constant'},
+    {kind:'Kmod',title:'Modified stiffness matrix'},
+    {kind:'Fmod',title:'Modified {F}'}
+  );
+  else steps.push({kind:'eliminate',title:'Elimination method'});
+  steps.push(
+    {kind:'u',title:'Nodal displacements'},
+    {kind:'reactions',title:'Support reactions'},
+    {kind:'stress',title:'Element strains and stresses'},
+    {kind:'balance',title:'Equilibrium check'}
+  );
+  const result = {k,K,F,C,Kmod,Fmod,q,stress,strain,reactions,ok,steps,
+    X,els,fixed,targets,offsets,trial,closed,gap,maxDiag,applied,system,residual,tolerance,
+    maxStress:Math.max(...stress.map(Math.abs)),minU:Math.min(...q),maxU:Math.max(...q)};
+  JSON.stringify(result,(_,v) => {
+    requireValue(typeof v !== 'number' || Number.isFinite(v), 'Check the range of the axial inputs.');
+    return v;
+  });
+  return result;
+}
+
+// Independent numerical references, including the original and modified systems.
+function testAxial() {
+  let success = true;
+  function check(name,actual,expected,limit=Math.abs(expected)*0.001) {
+    const pass = Number.isFinite(actual) && Math.abs(actual-expected) <= limit;
+    console.log('[FEMora axial] '+(pass?'PASS ':'FAIL ')+name,{actual,expected,limit});
+    if (!pass) success = false;
+  }
+  try {
+    const r=solveAxialPenalty([{L:150,A:250,E:200},{L:150,A:250,E:200}],
+      [{node:2,P:60}],[{node:1,a:0}],{node:3,value:0.12});
+    const global=[[3.3333,-3.3333,0],[-3.3333,6.6667,-3.3333],[0,-3.3333,3.3333]];
+    const modified=[[66670,-3.3333,0],[-3.3333,6.6667,-3.3333],[0,-3.3333,66670]];
+    for(let i=0;i<3;i++) {
+      for(let j=0;j<3;j++) {
+        check('K'+(i+1)+(j+1),r.K[i][j],global[i][j]*1e5);
+        check('Kmod'+(i+1)+(j+1),r.Kmod[i][j],modified[i][j]*1e5);
+      }
+      check('F'+(i+1)+' (N)',r.F[i],[0,60000,0][i]);
+      check('Fmod'+(i+1)+' (N)',r.Fmod[i],[0,60000,8e8][i]);
+      check('u'+(i+1)+' (mm)',r.q[i],[7.50e-6,0.150005,0.120002][i]);
+    }
+    check('Free end (mm)',r.trial.q[2],0.18);
+    check('Gap closed',Number(r.closed),1);
+    check('a3 (mm)',r.targets[2],0.12);
+    check('C (N/mm)',r.C,6.6667e9);
+    for(let i=0;i<2;i++) {
+      check('k'+(i+1)+' (N/mm)',r.k[i],3.3333e5);
+      check('Stress '+(i+1)+' (MPa)',r.stress[i],[200,-40][i]);
+      check('Strain '+(i+1),r.strain[i],[0.001,-0.0002][i]);
+    }
+    check('R1 (kN)',r.reactions[0]/1000,-49.999);
+    check('R3 (kN)',r.reactions[2]/1000,-10.001);
+    check('Equilibrium residual (N)',r.residual,0,60);
+    check('Equilibrium check',Number(r.ok),1);
+  } catch(error) {
+    console.error('[FEMora axial] FAIL sample solve',error);
+    return false;
+  }
+  return success;
+}
+// END axialSolver.js
+// All table-to-solver and solver-to-table conversions share the same unit definitions.
+function convertInputs(model,table=null){
+ const units={
+   L:{mm:1,cm:10,m:1000}, A:{'mm²':1,'cm²':100,'m²':1e6},
+   E:{GPa:1,MPa:1e-3,Pa:1e-9}, P:{kN:1,N:1e-3}
+ };
+ const field=k=>k==='gap'?'L':k.split('.').at(-1);
+ const choices=k=>Object.keys(units[field(k)]||{});
+ const unit=k=>model?.units?.[k]||choices(k)[0];
+ const convert=(k,v,reverse=false,source=unit(k))=>{
+   if(v==null)return null;
+   const f=source==='kPa'?1e-6:units[field(k)]?.[source]??1;
+   if(f===1)return v;
+   return reverse?(f<1?v*Math.round(1/f):v/f):(f<1?v/Math.round(1/f):v*f)
+ };
+ if(!model)return {choices,convert};
+ const read=(k,v)=>{
+   const input=table?.querySelector('input[data-key="'+k+'"]');
+   if(!input)return v;
+   if(!Number.isFinite(input.valueAsNumber))return null;
+   // Keep the original double through repeated unit changes.
+   return input.valueAsNumber===convert(k,v,true)?v:convert(k,input.valueAsNumber);
+ };
+ const elements=model.segments.map((e,i)=>{
+   const k='segments.'+i+'.';
+   return {L:read(k+'L',e.L),A:read(k+'A',e.A),E:read(k+'E',e.E===undefined?model.E:e.E)}
  });
- nd=X.length;fixed=[0]
- }else if(beam){
+ const loads=model.loads.map((l,i)=>({node:read('loads.'+i+'.node',l.node),P:read('loads.'+i+'.P',l.P)}));
+ const last=elements.length+1,supports=[{node:1,a:0}];
+ if(model.right==='Fixed')supports.push({node:last,a:0});
+ const gap=model.right==='Gap'?{node:last,value:read('gap',model.gap)}:null;
+ return {elements,loads,supports,gap,choices,unit,convert}
+}
+function axialInputs(model,table){
+ const input=convertInputs(model,table);
+ const {elements,loads,gap}=input;
+ if(model.count!==undefined&&model.count!==elements.length)throw Error('Enter a whole element count from 1 to 30.');
+ if(!elements.length||elements.length>30)throw Error('Enter 1 to 30 elements.');
+ if(!loads.length||loads.length>30)throw Error('Enter 1 to 30 loads.');
+ for(const [i,e] of elements.entries())if(![e.A,e.L,e.E].every(v=>Number.isFinite(v)&&v>0))throw Error('Enter a positive number for L, A and E of element '+(i+1)+'.');
+ for(const l of loads){
+   if(!Number.isFinite(l.P))throw Error('Enter a signed load.');
+   if(!Number.isInteger(l.node)||l.node<1||l.node>elements.length+1)throw Error('Load node must be an existing node number.');
+ }
+ if(gap&&(!Number.isFinite(gap.value)||gap.value<0))throw Error('Enter a nonnegative gap.');
+ return input
+}
+function runAxial(model,table){
+ const {elements,loads,supports,gap}=axialInputs(model,table);
+ return model.method==='Penalty'
+   ?solveAxialPenalty(elements,loads,supports,gap)
+   :solveAxialElimination(elements,loads,supports,gap)
+}
+function solve(d,preview=false){
+ if(d.type==='bar')return preview?void axialInputs(d):runAxial(d);
+ const {type:t,E,nodes:n,members:h,loads:p,supports:b,L}=d,beam=t==='beam',tr=t==='truss';
+ const check=(ok,msg)=>{if(!ok)throw Error(msg)};
+ check(beam||tr,'Unknown structure type.');
+ for(let v of Object.values(d))if(Array.isArray(v)){check(v.length<=30,'Use up to 30 rows per table.');for(let row of v)for(let [key,x] of Object.entries(row))if(!['support','kind'].includes(key))check(Number.isFinite(x),'Enter a number for '+key+'.')}
+ if(!beam||d.EI==null)check(E>0&&Number.isFinite(E),'Enter a positive Young’s modulus E.');
+ let X=[0],els=[],fixed=[],nd,EI;
+ if(beam){
  EI=d.EI==null?E*1000*d.I:d.EI*1e9;
  check(Number.isFinite(L)&&L>0&&Number.isFinite(EI)&&EI>0,'Enter a positive span and EI or E and I.');
  if(d.I!=null)check(d.I>0,'Second moment of area I must be positive.');
@@ -126,24 +367,13 @@ function solve(d,preview=false){
  check(nd<=80,'Use at most 80 degrees of freedom.');
  let zeros=()=>Array(nd).fill(0),K=zeros().map(zeros),F=zeros();
  for(let r of p){
- if(a||tr){check(Number.isInteger(r.node)&&r.node>=1&&r.node<=(a?nd:n.length),'Load node must be an existing node number.');
- if(a){
-   check(Number.isFinite(r.P),'Enter a signed axial force in kN.');
-   F[r.node-1]+=r.P*1000; // The direction control sets the sign of P.
- }else{F[2*r.node-2]+=1000*r.Fx;F[2*r.node-1]+=1000*r.Fy}}
+ if(tr){check(Number.isInteger(r.node)&&r.node>=1&&r.node<=n.length,'Load node must be an existing node number.');
+ F[2*r.node-2]+=1000*r.Fx;F[2*r.node-1]+=1000*r.Fy}
  else{check(['Point','Moment','UDL'].includes(r.kind),'Choose a beam load type.');if(r.kind!=='UDL')F[2*X.indexOf(r.x)+(r.kind==='Moment'?1:0)]+=r.P*(r.kind==='Point'?-1000:1e6)}
  }
  if(preview)return;
  check(p.length,'Add a load before starting the solver.');
  for(let e of els){
- if(a){
-   const {i,j,A,E,L}=e;
-   const k=A*E/L; // E has already been converted from GPa to N/mm².
-   K[i][i]+=k; K[i][j]-=k;
-   K[j][i]-=k; K[j][j]+=k;
-   Object.assign(e,{k0:k,k:[[k,-k],[-k,k]],D:[i,j],v:[-1,1],f:[0,0]});
-   continue;
- }
  let {i,j,L:r,A,l,m,w}=e,D=[2*i,2*i+1,2*j,2*j+1],v=[-l,-m,l,m],k0=beam?EI/r**3:E*1000*A/r,
  k=(beam?[[12,6*r,-12,6*r],[6*r,4*r*r,-6*r,2*r*r],[-12,-6*r,12,-6*r],[6*r,2*r*r,-6*r,4*r*r]]:v.map(x=>v.map(y=>x*y))).map(row=>row.map(x=>x*k0)),f=beam?[w*r/2,w*r*r/12,w*r/2,-w*r*r/12]:D.map(()=>0);
  D.forEach((u,z)=>{F[u]+=f[z];D.forEach((o,g)=>K[u][o]+=k[z][g])});Object.assign(e,{D,k,f,k0,v:beam?[]:v})
@@ -157,48 +387,20 @@ function solve(d,preview=false){
  const scale=free.map(i=>Math.sqrt(matrix[i][i])),err='Unstable model. Check supports and member connectivity.';
  check(scale.every(x=>x>0),err);
  let B=lhs.map((row,r)=>[...row.map((v,c)=>v/scale[r]/scale[c]),rhs[r]/scale[r]]),N=B.length;
- const rowScale=scale.slice();
  for(let i=0;i<N;i++){let k=i;for(let j=i+1;j<N;j++)if(Math.abs(B[j][i])>Math.abs(B[k][i]))k=j;
  [B[k],B[i]]=[B[i],B[k]];check(Math.abs(B[i][i])>1e-12,err);
- [rowScale[k],rowScale[i]]=[rowScale[i],rowScale[k]];
  for(let j=i+1;j<N;j++){let r=B[j][i]/B[i][i];for(let c=i;c<=N;c++)B[j][c]-=r*B[i][c]}}
  for(let i=N-1;i>=0;i--){let u=B[i][N];for(let j=i+1;j<N;j++)u-=B[i][j]*q[free[j]]*scale[j];q[free[i]]=u/B[i][i]/scale[i]}
- // Undo equilibration for the displayed triangular system in physical units.
- const upper=a?B.map((row,i)=>row.map((v,j)=>v*rowScale[i]*(scale[j]??1))):null;
- return {q,lhs,rhs,indices:free,upper};
- }
- const targets=zeros(),end=nd-1;
- // Test the free end with q1 exactly zero, before adding any penalties.
- const trial=a&&d.right==='Gap'?linearSystem(K,F,[0],targets):null;
- const trialEnd=trial?.q[end];
- const equal=!!trial&&Math.abs(trialEnd-d.gap)<=16*Number.EPSILON*Math.max(Math.abs(trialEnd),d.gap);
- const closed=!!trial&&(trialEnd>=d.gap||equal);
- if(a&&(closed||d.right==='Fixed')){
-   fixed.push(end);
-   if(closed)targets[end]=d.gap;
+ return {q};
  }
  const free=all.filter(i=>!fixed.includes(i));
- const C=a&&d.method==='Penalty'?Math.max(...K.map((row,i)=>Math.abs(row[i])))*1e4:0;
- let system;
- if(C){
-   const Kmod=K.map(row=>row.slice()),Fmod=F.slice();
-   for(const i of fixed)Kmod[i][i]+=C;
-   for(const i of fixed)Fmod[i]+=C*targets[i];
-   system=linearSystem(Kmod,Fmod,[],zeros());
- }else system=linearSystem(K,F,fixed,targets);
- const {q}=system;
+ const {q}=linearSystem(K,F,fixed,zeros());
  const R=zeros();
- for(const i of fixed)R[i]=C?-C*(q[i]-targets[i]):dot(K[i],q)-F[i];
+ for(const i of fixed)R[i]=dot(K[i],q)-F[i];
  const plots=[[],[],[]];
  for(let e of els){
  let u=e.D.map(i=>q[i]),r=e.L;e.u=u;e.forces=e.k.map((row,i)=>dot(row,u)-e.f[i]);
- if(a){
-   const extension=q[e.j]-q[e.i];
-   e.strain=extension/e.L;
-   e.stress=e.E*extension/e.L;
-   e.force=e.A*e.stress;
-   e.roundoff=Math.abs(u[1]-u[0])<=32*Number.EPSILON*Math.max(Math.abs(u[0]),Math.abs(u[1]));
- }else if(tr){
+ if(tr){
    e.force=e.k0*dot(e.v,u);e.stress=e.force/e.A;
  }else{
  let [V,H]=e.forces,w=e.w,at=x=>u[0]+x*(u[1]+x*(-H/2+x*(V/6+x*w/24))/EI),slope=x=>u[1]+x*(-H+x*(V/2+x*w/6))/EI;
@@ -209,12 +411,6 @@ function solve(d,preview=false){
  }
  }
  let result={q,R,F,K,els,X,free,fixed,plots,EI};
- if(a){
-   const residual=[...F,...R].reduce((v,x)=>v+x,0);
-   const tolerance=0.001*p.reduce((sum,l)=>sum+Math.abs(l.P*1000),0);
-   const balanced=tolerance===0?residual===0:Math.abs(residual)<tolerance;
-   Object.assign(result,{C,targets,trial,closed,equal,system,residual,tolerance,balanced});
- }
  JSON.stringify(result,(k,v)=>{if(typeof v==='number')check(Number.isFinite(v),'Check for missing or excessively large values.');return v});return result
 }
 </script>
@@ -306,22 +502,31 @@ function barQuestion(){
  $('question').innerHTML='Consider a bar '+(n===2&&uniform?'':'with '+mark('count')+' elements ')+'shown in figure. '+loads+' The bar is fixed at the left end and '+right+'. '+info+' Using the '+highlight('method',d.method.toLowerCase())+' method of handling boundary conditions, determine the nodal displacements, element stresses and support reactions.'
 }
 function barEditor(field,select,table){
+ const {convert,unit,choices}=convertInputs(d);
+ const measure=(k,name)=>{
+   const u=unit(k),title=name+' ('+u+')';
+   labels[k]=title;
+   const value=convert(k,get(k),true);
+   const options=choices(k).map(v=>'<option '+(v===u?'selected':'')+'>'+v+'</option>').join('');
+   return '<span class="unitField"><input type="number" step="any" '+(String(value).length>6?'data-wide ':'')+'aria-label="'+title+'" data-key="'+k+'" value="'+(value??'')+'"><select data-unit="'+k+'" aria-label="'+name+' unit" title="'+(k.endsWith('.E')?'MPa = N/mm² · Pa = N/m²':name)+'">'+options+'</select></span>'
+ };
  Object.assign(labels,{count:'Number of elements · 1–30',total:'Total length · rescale all elements (mm)',gap:'Clear gap a (mm)',right:'Right support',method:'Boundary condition method','all.L':'All lengths (mm)','all.A':'All areas (mm²)','all.E':'All moduli (GPa)'});
  const properties=d.segments.map((e,i)=>{
    let k='segments.'+i+'.';
-   return [i+1,field(k+'L','Element '+(i+1)+' · length (mm)'),field(k+'A','Element '+(i+1)+' · area (mm²)'),field(k+'E','Element '+(i+1)+' · modulus (GPa)')]
+   const label='Element '+(i+1)+' · ';
+   return [i+1,measure(k+'L',label+'length'),measure(k+'A',label+'area'),measure(k+'E',label+'modulus')]
  });
  const loads=d.loads.map((l,i)=>{
    const k='loads.'+i+'.';
    labels['dir.'+i]='Load direction';
-   return [field(k+'node','Load '+(i+1)+' · node'),field(k+'P','Load '+(i+1)+' · signed P (kN)'),select('dir.'+i,['Right (+)','Left (−)']),d.loads.length>1?'<button class="del" aria-label="Remove load" data-del="loads.'+i+'">×</button>':'']
+   return [field(k+'node','Load '+(i+1)+' · node'),measure(k+'P','Load '+(i+1)+' · signed P'),select('dir.'+i,['Right (+)','Left (−)']),d.loads.length>1?'<button class="del" aria-label="Remove load" data-del="loads.'+i+'">×</button>':'']
  });
  return '<div class="barInputs"><div class="row block"><h3>Elements</h3>'+field('count',labels.count)+'</div>'+
- table(['#','L (mm)','A (mm²)','E (GPa)'],properties)+
+ table(['#','Length L','Area A','Modulus E'],properties)+
  '<div class="block"><div class="row"><h3>Axial loads</h3><button class="link" data-add="loads">＋ Add load</button></div>'+
- table(['Node','P (kN)','Direction',''],loads)+'</div><div class="block"><h3>Boundary conditions</h3><div class="barBC">'+
+ table(['Node','Load P','Direction',''],loads)+'</div><div class="block"><h3>Boundary conditions</h3><div class="barBC">'+
  '<label>Left end<strong>Fixed</strong></label><label>Right end'+select('right',barSelect.right)+'</label>'+
- (d.right==='Gap'?'<label>Gap a (mm)'+field('gap',labels.gap)+'</label>':'')+'<label>Method'+select('method',barSelect.method)+'</label></div></div></div>'
+ (d.right==='Gap'?'<div class="small">Gap a'+measure('gap','Gap a')+'</div>':'')+'<label>Method'+select('method',barSelect.method)+'</label></div></div></div>'
 }
 function barPopup(k,r,focus){
  const options=barSelect[k]||(k.startsWith('dir.')?['Right (+)','Left (−)']:null);
@@ -384,12 +589,20 @@ function parse(raw,t){
     .replace(/\b(\d+(?:\.\d+)?)\s*(mm|cm|m)\s+(?:long\s+)?(simply supported\s+)?beam\b/i,'L = $1 $2 $3beam')
     .replace(/\b([LA])\s*([12])\s+and\s+\1\s*([23])\s*=/gi,'$1$2=$1$3=');
  let vals={};
+ const axial=t==='bar'?convertInputs():null,entered={};
+ if(axial)s=s.replace(/N\s*\/\s*mm2\b/gi,'MPa').replace(/N\s*\/\s*m2\b/gi,'Pa');
  for(let m of all('\\b((?:(?:EI|Fx|Fy|[ELAIcPw])_?\\d*\\s*(?:=|:|of\\b|is\\b)\\s*)+)'+N+'\\s*'+U)){
  for(let key of m[1].match(/(?:EI|Fx|Fy|[ELAIcPw])_?\d*/gi)||[]){
  let k=key.toUpperCase().replace('_',''),x=+m[2],u=clean(m[3]);
+ if(axial&&/^[EAL]\d*$/.test(k)){
+   const unit=axial.choices(k[0]).find(v=>v.toLowerCase().replace('²','2')===u);
+   entered[k]=unit;
+   vals[k]=axial.convert(k[0],x,false,unit||(u==='kpa'?'kPa':''));
+   continue
+ }
  if(k[0]==='E'&&k!=='EI')x*=({mpa:.001,pa:1e-9,kpa:1e-6,'n/mm2':.001}[u]||1);
  if(k==='EI')x*=({nmm2:1e-9,nm2:.001}[u]||1);
- if(k[0]==='L')x=dist(x,u)*(t==='bar'&&u?1000:1);
+ if(k[0]==='L')x=dist(x,u);
  if(k[0]==='A')x*=({m2:1e6,cm2:100}[u]||1);
  if(k==='I')x*=({m4:1e12,cm4:1e4}[u]||1);
  if(k==='C'&&u)x=dist(x,u)*1000;
@@ -403,11 +616,13 @@ function parse(raw,t){
  if(count<1||count>30)throw Error('Use 1 to 30 elements.');
  const gap=s.match(/\bgap\s*(?:of|is|=|:)?\s*(?:a\s*=\s*)?([-+]?(?:\d*\.)?\d+(?:e[+-]?\d+)?)\s*(mm|cm|m\b)?/i);
  d.right=/both ends (?:are )?fixed|right (?:end )?(?:is )?fixed|fixed at (?:the )?right/i.test(s)?'Fixed':/\bgap\b/i.test(s)&&!/\bno gap\b/i.test(s)?'Gap':'None';
- d.gap=gap?+gap[1]*({m:1000,cm:10}[clean(gap[2])]||1):null;
+ d.units={gap:clean(gap?.[2])||'mm'};
+ d.gap=gap?axial.convert('gap',+gap[1],false,d.units.gap):null;
  d.method=/elimination/i.test(s)?'Elimination':/penalty/i.test(s)||d.right==='Gap'?'Penalty':'Elimination';
  d.count=count;
  d.segments=Array.from({length:count},(_,i)=>({L:vals['L'+(i+1)]??(mid&&!/each|segment|element/i.test(s)?vals.L/count:vals.L)??null,A:vals['A'+(i+1)]??vals.A??null,E:vals['E'+(i+1)]??vals.E??null}));
  for(let e of d.segments)if(!Number.isFinite(e.L))e.L=null;
+ d.segments.forEach((e,i)=>{for(const f of ['L','A','E'])d.units['segments.'+i+'.'+f]=entered[f+(i+1)]||entered[f]});
  if(!/fixed|clamp/i.test(s))warnings.push('Assumed a fixed left end.');
  }
  if(t==='beam'){
@@ -438,6 +653,9 @@ function parse(raw,t){
  let x=pos[0]??(/mid|cent/i.test(tail)?d.L/2:/right|free end/i.test(tail)?d.L:kind==='UDL'||/left/i.test(tail)?0:null);
  d.loads.push({kind,P,x,...(kind==='UDL'?{end:pos[1]??d.L}:{})})
  }else if(t==='bar'){
+ const loadUnit=u==='n'?'N':'kN';
+ d.units['loads.'+d.loads.length+'.P']=loadUnit;
+ P=axial.convert('P',+m[1],false,loadUnit);
  if(!node&&/mid[- ]?point|midspan|cent(?:er|re)/i.test(tail+' '+before)){
    const length=d.segments.reduce((sum,e)=>sum+e.L,0);
    let pos=0;
@@ -553,7 +771,7 @@ function barDiagram(){
  s+=dim(X[0],end,y+155)+label((X[0]+end)/2,y+136,'total',num(total)+' mm',dimBlue,19);
  $('drawing').className='textbook';
  $('drawing').innerHTML='<svg class="'+(n<=3?'compact':'')+'" role="img" aria-label="Axial bar, forces and dimensions" viewBox="0 0 '+W+' '+H+'" style="min-width:'+Math.round(W*.68)+'px">'+s+'</svg>';
- $('model').innerHTML=highlight('count',n+(n===1?' element':' elements'));
+ $('model').innerHTML='<span class="verifiedAxial'+(axialVerified?'':' fail')+'">'+(axialVerified?'Solver verified ✔':'Verification failed ✘')+'</span> '+highlight('count',n+(n===1?' element':' elements'));
  $('params').innerHTML='<span>Left · Fixed</span><span>Right · '+highlight('right',hasGap?'Wall with gap':d.right)+'</span>'+highlight('method',d.method)+
  d.loads.map((l,i)=>'<span>Load at node '+mark('loads.'+i+'.node')+' '+highlight('dir.'+i,l.P<0?'←':'→')+'</span>').join('')+
  (hasGap?'<small>Gap shown enlarged</small>':'')
@@ -594,125 +812,145 @@ function math(s){return window.katex?katex.renderToString(s,{throwOnError:false,
 const eq=s=>'<div class="eq">'+math(s)+'</div>',tip=(v,s)=>'<span tabindex="0" data-tip="'+(tips.push(s)-1)+'">'+v+'</span>',peak=a=>a.reduce((p,r)=>Math.abs(r[1])>Math.abs(p[1])?r:p);
 function barTitles(){
  return ['Given data and element stiffness','Global stiffness matrix','Applied load vector','Gap check',
-   ...(d.method==='Penalty'?['Penalty constant','Modified stiffness matrix','Modified load vector']:['Elimination method']),
+   ...(d.method==='Penalty'?['Penalty constant','Modified stiffness matrix','Modified {F}']:['Elimination method']),
    'Nodal displacements','Support reactions','Element strains and stresses','Equilibrium check']
 }
-function showBar(r,instant){
- // No display rounding enters the assembly, linear solve or force recovery.
- r={...r,els:r.els.map(e=>e.roundoff?{...e,force:0,strain:0,stress:0}:e)};
- const {q,F,K,R,els,C,targets,trial,closed,equal,system,fixed,balanced,residual,tolerance}=r;
- const n=els.length,end=n+1,steps=[],T=String.raw;
- tips=[];
+let cachedAxial=null;
+const axialUnits={stress:'MPa',displacement:'mm',force:'kN'};
+const outputU=x=>axialUnits.displacement==='m'?x/1000:x;
+const outputS=x=>axialUnits.stress==='GPa'?x/1000:x;
+const outputF=x=>axialUnits.force==='kN'?x/1000:x;
+$('results').addEventListener('change',e=>{
+ const key=e.target.dataset.output;
+ if(!key||!cachedAxial||t!=='bar')return;
+ axialUnits[key]=e.target.value;
+ closePop();
+ showBar(cachedAxial,true,true)
+});
+function conversionLines(){
+ const {unit,convert}=convertInputs(d);
+ const unique=new Set(),lines=[];
+ const value=x=>String(+x.toPrecision(14));
+ const vis=(key,x)=>value(convert(key,x,true))+' '+unit(key);
+ for(const [i,e] of d.segments.entries()){
+   const k='segments.'+i+'.E',line='E = '+vis(k,e.E)+(unit(k)==='GPa'?'':' = '+value(e.E)+' GPa')+' = '+value(e.E)+' × 10³ N/mm² (MPa)';
+   if(!unique.has(line)){unique.add(line);lines.push(line)}
+ }
+ const add=(k,x,label)=>{
+   const base=convertInputs(d).choices(k)[0];
+   if(unit(k)!==base)lines.push(label+' = '+vis(k,x)+' = '+value(x)+' '+base)
+ };
+ d.segments.forEach((e,i)=>['L','A'].forEach(f=>add('segments.'+i+'.'+f,e[f],f+(i+1))));
+ d.loads.forEach((l,i)=>add('loads.'+i+'.P',l.P,'P'+(i+1)));
+ if(d.right==='Gap')add('gap',d.gap,'a');
+ return lines.join('<br>')
+}
+function outputSelectors(){
+ return '<div class="displayUnits">'+Object.entries({stress:['MPa','GPa'],displacement:['mm','m'],force:['kN','N']}).map(([k,opts])=>
+   '<label>'+k[0].toUpperCase()+k.slice(1)+' <select data-output="'+k+'">'+opts.map(v=>'<option '+(axialUnits[k]===v?'selected':'')+'>'+v+'</option>').join('')+'</select></label>'
+ ).join('')+'</div>'
+}
+function showBar(r,instant,redisplay=false){
+ cachedAxial=r;tips=[];
+ const {q,K,F,C,Kmod,Fmod,els,system,trial,closed,targets,fixed,reactions,stress,strain,steps}=r;
+ const T=String.raw,n=q.length-1;
+ const {force:fu,stress:su,displacement:du}=axialUnits;
  const fmt=x=>String(+x.toPrecision(12)).replace(/e\+?(-?\d+)/,'\\times10^{$1}');
- const sci=(x,places=4)=>{
+ const sci=(x,digits=4)=>{
    if(!x)return '0';
-   const [m,p]=x.toExponential(places).split('e');
+   const [m,p]=x.toExponential(digits).split('e');
    return T`${m}\times10^{${+p}}`
  };
- const compact=x=>Math.abs(x)>=1e6||Math.abs(x)>0&&Math.abs(x)<1e-4?sci(x):fmt(x);
- const disp=x=>Math.abs(x)>0&&Math.abs(x)<1e-5?sci(x,2):x.toFixed(6);
- const qText=x=>Math.abs(x)>0&&Math.abs(x)<1e-5?x.toExponential(2):x.toFixed(6);
- const forceText=x=>(x/1000).toFixed(3);
- const stressText=x=>(x>0?'+':'')+x.toFixed(2);
+ const uText=(x,mode='tex')=>{
+   const val=outputU(x);
+   if(val!==0&&Math.abs(val)<1e-5){
+     if(mode==='tex')return sci(val,2);
+     const [m,p]=val.toExponential(2).split('e');
+     return m+' × 10'+String(+p).split('').map(c=>c==='-'?'⁻':'⁰¹²³⁴⁵⁶⁷⁸⁹'[c]).join('')
+   }
+   // Decimal display only. Remove binary noise at half-way rounding boundaries.
+   return Number(val.toPrecision(15)).toFixed(du==='mm'?6:9)
+ };
+ const forceText=x=>outputF(x).toFixed(3);
+ const stressText=x=>outputS(x).toFixed(su==='MPa'?2:5);
  const column=items=>T`\begin{Bmatrix}${items.join('\\\\')}\end{Bmatrix}`;
- const qVector=indices=>column(indices.map(i=>T`q_{${i+1}}`));
- const scaled=x=>Math.abs(x)>0&&Math.abs(x)<1e-4?sci(x):String(+x.toFixed(4));
- const matrix=(m,scale=1)=>T`\begin{bmatrix}${m.map(row=>row.map(x=>scale===1?compact(x):scaled(x/scale)).join('&')).join('\\\\')}\end{bmatrix}`;
- const systemLine=o=>o.indices.length?eq(T`${matrix(o.lhs)}${qVector(o.indices)}=${column(o.rhs.map(compact))}`):'<p>All nodal displacements are prescribed.</p>';
+ const matrix=(m,scale=1)=>T`\begin{bmatrix}${m.map(row=>row.map(x=>scale===1?fmt(x):fmt(+(x/scale).toPrecision(5))).join('&')).join('\\\\')}\end{bmatrix}`;
+ const unknowns=ids=>column(ids.map(i=>T`u_{${i+1}}`));
+ const reduced=s=>s.indices.length?eq(T`${matrix(s.lhs)}${unknowns(s.indices)}=${column(s.rhs.map(fmt))}`):'<p>All displacements are prescribed.</p>';
  const table=(head,rows)=>'<div class="scroll frame"><table><thead><tr>'+head.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
- const state=e=>e.stress===0?'Zero':e.stress>0?'Tension':'Compression';
- const stressEq=e=>T`\sigma_{${e.i+1}}=\frac{${fmt(e.E)}\left(${fmt(e.u[1])}-(${fmt(e.u[0])})\right)}{${fmt(e.L)}}\approx ${stressText(e.stress)}\ \mathrm{MPa}`;
+ const stressEq=i=>T`\sigma_{${i+1}}=\frac{${fmt(els[i].E)}\left(${fmt(q[i+1])}-(${fmt(q[i])})\right)}{${fmt(els[i].L)}}\approx ${stressText(stress[i])}\ \mathrm{${su}}`;
  const reactionEq=i=>{
    const j=i+1;
-   if(!fixed.includes(i))return T`R_{${j}}=0.000\ \mathrm{kN}\quad\text{(free end)}`;
-   if(!C)return T`R_{${j}}=(Kq-F)_{${j}}=\frac{${fmt(K[i].reduce((v,x,j)=>v+x*q[j],0))}-(${fmt(F[i])})}{10^3}\approx ${forceText(R[i])}\ \mathrm{kN}`;
-   const delta=q[i]-targets[i];
-   return T`\begin{aligned}R_{${j}}&=-C(q_{${j}}-a_{${j}})\\
+   if(!fixed.includes(i))return T`R_{${j}}=0.000\ \mathrm{${fu}}\quad\text{(free end)}`;
+   if(!C)return T`R_{${j}}=(Ku-F)_{${j}}\approx ${forceText(reactions[i])}\ \mathrm{${fu}}`;
+   return T`\begin{aligned}R_{${j}}&=-C(u_{${j}}-a_{${j}})\\
     &\approx -${sci(C)}\left(${fmt(q[i])}-${fmt(targets[i])}\right)\ \mathrm{N}\\
-    &\approx -${sci(C)}\left(${sci(delta,7)}\right)\ \mathrm{N}\\
-    &\approx ${R[i].toFixed(3)}\ \mathrm{N}=${forceText(R[i])}\ \mathrm{kN}\end{aligned}`
+    &\approx -${sci(C)}\left(${sci(r.offsets[i],7)}\right)\ \mathrm{N}\\
+    &\approx ${forceText(reactions[i])}\ \mathrm{${fu}}\end{aligned}`
  };
- const qTip=i=>{
-   if(!C&&fixed.includes(i))return T`q_{${i+1}}=a_{${i+1}}=${disp(targets[i])}`;
-   const j=system.indices.indexOf(i),off=system.lhs[j].reduce((v,c,k)=>v+(k===j?0:c*q[system.indices[k]]),0);
-   return T`q_{${i+1}}=\frac{${fmt(system.rhs[j])}-(${fmt(off)})}{${fmt(system.lhs[j][j])}}\approx${disp(q[i])}\ \mathrm{mm}`
+ const uTip=i=>T`u_{${i+1}}\approx ${uText(q[i])}\ \mathrm{${du}}`;
+ const forceStep=(f,i)=>{
+   const j=i+1;
+   if(!fixed.includes(i))return eq(T`\widetilde F_{${j}}=F_{${j}}=${fmt(f)}\ \mathrm N\quad\text{(unchanged)}`);
+   const answer=Math.abs(Fmod[i])>=1e6?sci(Fmod[i]).replace(/(\.\d*?[1-9]|\.0)0+(?=\\times)/,'$1'):fmt(Fmod[i]);
+   return eq(T`\widetilde F_{${j}}=F_{${j}}+C\,a_{${j}}=${fmt(f)}+(${sci(C)})(${fmt(targets[i])})\approx ${answer}\ \mathrm N`)
  };
- steps.push('<p>Use N, mm and N/mm² (MPa). Rightward loads are positive.</p>'+
-   table(['Element','Nodes','L (mm)','A (mm²)','E (N/mm²)'],els.map(e=>[e.i+1,(e.i+1)+' → '+(e.j+1),num(e.L),num(e.A),num(e.E)]))+
-   eq(T`k_e=\frac{A_e E_e}{L_e},\qquad [k]^{(e)}=k_e\begin{bmatrix}1&-1\\-1&1\end{bmatrix}`)+
-   els.map(e=>eq(T`k_{${e.i+1}}=\frac{${fmt(e.A)}\times ${fmt(e.E)}}{${fmt(e.L)}}\approx ${e.k0.toFixed(2)}\approx ${sci(e.k0)}\ \mathrm{N/mm}`)).join(''));
- steps.push('<p>Add each element matrix into the two rows and columns of its connected nodes.</p>'+
-   eq(T`K=\sum_e T_e^T[k]^{(e)}T_e\approx 10^5\times${matrix(K,1e5)}\ \mathrm{N/mm}`));
- steps.push(eq(d.loads.map(l=>T`P_{${l.node}}=${l.P.toFixed(3)}\times10^3=${fmt(l.P*1000)}\ \mathrm N`).join(',\\quad '))+
-   eq(T`F=${column(F.map(fmt))}\ \mathrm N`));
- if(trial){
-   steps.push('<p>Set q₁ = 0 exactly. Ignore the right wall for this trial solve.</p>'+
-     systemLine(trial)+eq(T`q^{\rm free}=${column(trial.q.map(disp))}\ \mathrm{mm}`)+
-     '<p class="barCallout">Free end displacement = '+num(trial.q[n])+' mm '+(equal?'=':closed?'≥':'&lt;')+' gap '+num(d.gap)+' mm → gap '+(closed?'closes':'stays open')+'</p>'+
-     eq(closed?T`a_{${end}}=${fmt(d.gap)}\ \mathrm{mm}`:T`R_{${end}}=0.000\ \mathrm{kN},\quad\text{right end free}`))
- }else steps.push(d.right==='Fixed'?'<p>Both ends are fixed. Prescribe zero displacement at both walls.</p>':'<p>No right wall. The right end is free and its reaction is zero.</p>');
- const prescribed=eq(fixed.map(i=>T`a_{${i+1}}=${fmt(targets[i])}\ \mathrm{mm}`).join(',\\quad '));
- if(C){
-   steps.push(prescribed+eq(T`C=\max_i|K_{ii}|\times10^4\approx ${sci(C/1e4)}\times10^4\approx ${sci(C)}\ \mathrm{N/mm}`));
-   steps.push(K.map((row,i)=>{
-     const j=i+1,diag=T`K_{${j},${j}}`;
-     return eq(fixed.includes(i)?
-       T`\widetilde K_{${j},${j}}=${diag}+C\approx ${sci(row[i])}+${sci(C)}\approx ${scaled(system.lhs[i][i]/1e5)}\times10^5\ \mathrm{N/mm}`:
-       T`\widetilde K_{${j},${j}}=${diag}\approx ${sci(row[i])}\ \mathrm{N/mm}\quad\text{(unchanged)}`)
-   }).join('')+eq(T`K_{\rm mod}\approx10^5\times${matrix(system.lhs,1e5)}\ \mathrm{N/mm}`));
-   const forceSteps=F.map((f,i)=>{
-     const j=i+1;
-     if(!fixed.includes(i))return eq(T`\widetilde F_{${j}}=F_{${j}}=${fmt(f)}\ \mathrm N\quad\text{(no support, unchanged)}`);
-     const value=system.rhs[i];
-     const answer=Math.abs(value)>=1e6?sci(value,4).replace(/(\.\d*?[1-9]|\.0)0+(?=\\times)/,"$1"):fmt(value);
-     return eq(T`\widetilde F_{${j}}=F_{${j}}+C\,a_{${j}}=${fmt(f)}+(${sci(C)})(${fmt(targets[i])})\approx ${answer}\ \mathrm N`)
-   }).join('');
-   steps.push(forceSteps+eq(T`F_{\rm mod}=${column(system.rhs.map(fmt))}=10^5\times${column(system.rhs.map(v=>fmt(v/1e5)))}\ \mathrm N`)+
-     '<p class="small">The solver keeps full precision for the stiffness, penalty and modified loads.</p>');
- }else{
-   steps.push(prescribed+'<p>Move the known displacement terms to the right side and eliminate the supported rows and columns.</p>'+
-     eq(T`K_{ff}q_f=F_f-K_{fc}a_c`)+systemLine(system))
+ const prescribed=()=>eq(fixed.map(i=>T`a_{${i+1}}=${fmt(targets[i])}\ \mathrm{mm}`).join(',\\quad '));
+ function renderStep({kind}){
+   switch(kind){
+    case 'elements':return '<p id="inputConversions">'+conversionLines()+'</p>'+
+      table(['Element','Nodes','L (mm)','A (mm²)','E (N/mm²)'],els.map(e=>[e.i+1,(e.i+1)+' → '+(e.j+1),num(e.L),num(e.A),num(e.E)]))+
+      eq(T`k_e=\frac{A_e E_e}{L_e},\qquad [k]^{(e)}=k_e\begin{bmatrix}1&-1\\-1&1\end{bmatrix}`)+
+      els.map((e,i)=>eq(T`k_{${i+1}}=\frac{${fmt(e.A)}\times ${fmt(e.E)}}{${fmt(e.L)}}\approx ${sci(r.k[i])}\ \mathrm{N/mm}`)).join('');
+    case 'global':return eq(T`K=\sum_e T_e^T[k]^{(e)}T_e\approx 10^5\times${matrix(K,1e5)}\ \mathrm{N/mm}`);
+    case 'loads':return eq(r.applied.map(l=>T`P_{${l.node}}=${fmt(l.force)}\ \mathrm{N}`).join(',\\quad '))+eq(T`F=${column(F.map(fmt))}\ \mathrm N`);
+    case 'gap':{
+      if(!trial)return fixed.includes(n)?'<p>Both ends are fixed.</p>':'<p>No right wall. The right end is free.</p>';
+      return '<p>Set u₁ = 0. Ignore the wall for the trial solve.</p>'+reduced(trial)+
+        eq(T`u^{\rm free}=${column(trial.q.map(x=>uText(x)))}\ \mathrm{${du}}`)+
+        '<p class="barCallout">Free end displacement = '+num(outputU(trial.q[n]))+' '+du+(closed?' ≥ ':' &lt; ')+'gap '+num(outputU(r.gap.value))+' '+du+' → gap '+(closed?'closes':'stays open')+'</p>'+
+        eq(closed?T`a_{${n+1}}=${fmt(targets[n])}\ \mathrm{mm}`:reactionEq(n))
+    }
+    case 'penalty':return prescribed()+eq(T`C=\max_i|K_{ii}|\times10^4\approx ${sci(r.maxDiag)}\times10^4\approx ${sci(C,3)}\ \mathrm{N/mm}`);
+    case 'Kmod':return fixed.map(i=>eq(T`\widetilde K_{${i+1},${i+1}}=K_{${i+1},${i+1}}+C\approx ${sci(K[i][i])}+${sci(C)}\ \mathrm{N/mm}`)).join('')+
+      eq(T`K_{\rm mod}\approx 10^5\times${matrix(Kmod,1e5)}\ \mathrm{N/mm}`);
+    case 'Fmod':return F.map(forceStep).join('')+
+      eq(T`F_{\rm mod}=${column(Fmod.map(fmt))}=10^5\times${column(Fmod.map(v=>fmt(v/1e5)))}\ \mathrm N`);
+    case 'eliminate':return prescribed()+eq(T`K_{ff}u_f=F_f-K_{fc}a_c`)+reduced(system);
+    case 'u':{
+      let body=C?eq(T`K_{\rm mod}u=F_{\rm mod}`)+eq(T`10^5${matrix(Kmod,1e5)}${unknowns(system.indices)}\approx10^5${column(Fmod.map(v=>fmt(v/1e5)))}`):'';
+      if(system.indices.length)body+='<p>Gaussian elimination with partial pivoting gives</p>'+eq(T`\left[\begin{array}{${'r'.repeat(system.indices.length)}|r}${system.upper.map(row=>row.map(fmt).join('&')).join('\\\\')}\end{array}\right]`);
+      return body+eq(T`\boxed{${unknowns(q.map((_,i)=>i))}\approx${column(q.map(x=>uText(x)))}\ \mathrm{${du}}}`)+
+        q.map((v,i)=>tip('u'+(i+1)+' = '+uText(v,'text')+' '+du,uTip(i))).join(' &nbsp; ')
+    }
+    case 'reactions':return eq(C?T`R_i=-C(u_i-a_i)`:T`R=Ku-F`)+
+      (C?'<p class="small">Use unrounded displacements in mm to evaluate each penalty offset.</p>':'')+
+      [0,n].map(i=>eq(reactionEq(i))).join('');
+    case 'stress':return eq(T`\varepsilon_e=\frac{u_j-u_i}{L_e},\qquad \sigma_e=\frac{E_e(u_j-u_i)}{L_e}`)+
+      els.map((e,i)=>eq(T`\varepsilon_{${i+1}}\approx ${sci(strain[i])},\qquad `+stressEq(i))).join('')+
+      table(['Element','Strain','Stress ('+su+')','Force ('+fu+')','State'],els.map((e,i)=>[i+1,fmt(strain[i]),tip(stressText(stress[i]),stressEq(i)),tip(forceText(e.force),T`N=A\sigma\approx ${forceText(e.force)}\ \mathrm{${fu}}`),stress[i]===0?'Zero':stress[i]>0?'Tension (T)':'Compression (C)']));
+    case 'balance':{
+      const terms=[...F.filter(Boolean),...fixed.map(i=>reactions[i])];
+      const expression=terms.map((v,i)=>(v<0?' − ':i?' + ':'')+forceText(Math.abs(v))).join('');
+      return eq(T`\sum F_x=\sum_i P_i+\sum_{i\in S}R_i\approx ${sci(outputF(r.residual))}\ \mathrm{${fu}}`)+
+        '<p class="barCallout '+(r.ok?'':'bad')+'">'+expression+(r.ok?' ≈ 0 '+fu+' ✔':' ✘ Equilibrium error exceeds the allowed tolerance.')+'</p>'
+    }
+   }
  }
- let reduction='';
- if(system.indices.length){
-   const count=system.indices.length,row=system.upper.at(-1);
-   reduction=(C?eq(T`K_{\rm mod}q=F_{\rm mod}`)+eq(T`10^5${matrix(system.lhs,1e5)}${qVector(system.indices)}\approx10^5${column(system.rhs.map(v=>fmt(v/1e5)))}`):'')+
-     '<p>Gaussian elimination with partial pivoting gives the upper triangular system.</p>'+
-     eq('\\left[\\begin{array}{'+'r'.repeat(count)+'|r}'+system.upper.map(line=>line.map(compact).join('&')).join('\\\\')+'\\end{array}\\right]')+
-     '<p>Back-substitute starting with the last row.</p>'+
-     eq(T`q_{${system.indices.at(-1)+1}}=\frac{${fmt(row[count])}}{${fmt(row[count-1])}}\approx ${disp(q[system.indices.at(-1)])}\ \mathrm{mm}`)
- }
- steps.push(reduction+eq(T`q\approx${column(q.map(disp))}\ \mathrm{mm}`)+
-   q.map((v,i)=>tip('q'+(i+1)+' = '+qText(v)+' mm',qTip(i))).join(' &nbsp; '));
- steps.push(eq(C?T`R_i=-C(q_i-a_i)`:T`R=Kq-F`)+
-   (C?'<p class="small">Use the unrounded displacement at each support. Rounding before subtracting the target changes the reaction.</p>':'')+
-   [0,n].map(i=>(C&&fixed.includes(i)?eq(T`q_{${i+1}}\approx ${disp(q[i])}\ \mathrm{mm},\qquad a_{${i+1}}=${fmt(targets[i])}\ \mathrm{mm}`):'')+eq(reactionEq(i))).join(''));
- steps.push(eq(T`\varepsilon_e=\frac{q_j-q_i}{L_e},\qquad \sigma_e=\frac{E_e(q_j-q_i)}{L_e}`)+
-   els.map(e=>eq(T`\varepsilon_{${e.i+1}}\approx ${sci(e.strain)},\qquad `+stressEq(e))).join('')+
-   table(['Element','Strain','Stress (MPa)','Force (kN)','State'],els.map(e=>[e.i+1,fmt(e.strain),tip(stressText(e.stress),stressEq(e)),tip(forceText(e.force),T`N=${fmt(e.A)}(${fmt(e.stress)})\approx ${forceText(e.force)}\ \mathrm{kN}`),state(e)])));
- const terms=[...F.filter(Boolean),...fixed.map(i=>R[i])];
- const expression=terms.map((v,i)=>(v<0?' − ':i?' + ':'')+forceText(Math.abs(v))).join('');
- const roundedZero=terms.reduce((s,v)=>s+Math.round(v),0)===0;
- const whole=terms.map(v=>Math.round(v/1000));
- const roundedCheck=balanced&&whole.some(Boolean)&&whole.reduce((s,x)=>s+x,0)===0&&terms.some(v=>v%1000!==0)
-   ?eq(whole.map((v,i)=>(v<0?'-':i?'+':'')+Math.abs(v)).join('')+'=0\\ \\mathrm{kN}\\quad\\text{(rounded)}'):'';
-
- steps.push(eq(T`\sum F_x=\sum_i P_i+\sum_{i\in S}R_i\approx ${sci(residual)}\ \mathrm N`)+
-   eq(T`|\sum F_x|=${compact(Math.abs(residual))}\ \mathrm N\ ${tolerance===0?'=':balanced?'<':'\\ge'}\ ${fmt(tolerance)}\ \mathrm N`)+
-   roundedCheck+'<p class="barCallout '+(balanced?'':'bad')+'">'+expression+(balanced?(roundedZero?' = 0':' ≈ 0'):' ≠ 0')+' kN '+(balanced?'✔':'✘ Warning: equilibrium error exceeds the allowed tolerance.')+'</p>');
  $('steps').className='';
- $('steps').innerHTML=barTitles().map((title,i)=>step(title,i,steps[i],instant)).join('');
+ $('steps').innerHTML=steps.map((item,i)=>step(item.title,i,renderStep(item),instant)).join('');
  $('all').disabled=instant;
- const top=els.reduce((a,b)=>Math.abs(a.stress)>=Math.abs(b.stress)?a:b);
  const card=(title,v,formula)=>'<div>'+title+'<strong>'+tip(v,formula)+'</strong></div>';
- const qi=qText(q[1]);
- $('results').innerHTML='<div class="cards axialCards">'+card('q₂ · displacement',qi+' mm',qTip(1))+
-   card('Max |stress|',Math.abs(top.stress).toFixed(2)+' MPa',stressEq(top))+
-   [0,n].map(i=>card('R'+(i+1)+(i?' · right':' · left'),forceText(R[i])+' kN',reactionEq(i))).join('')+
+ const oldScale=$('scale')?.value;
+ if(redisplay){cancelAnimationFrame(anim);if(window.Plotly&&$('graph'))Plotly.purge('graph')}
+ $('results').innerHTML=outputSelectors()+'<div class="cards axialCards">'+card('u₂ · displacement',uText(q[1],'text')+' '+du,uTip(1))+
+   card('Max |stress|',stressText(r.maxStress)+' '+su,T`\max|\sigma|=${stressText(r.maxStress)}\ \mathrm{${su}}`)+
+   [0,n].map(i=>card('R'+(i+1)+(i?' · right':' · left'),forceText(reactions[i])+' '+fu,reactionEq(i))).join('')+
    '</div><section><div class="head row"><h2>'+icon('chart')+'Axial results</h2></div><div id="graph"></div></section>'+
    '<section><div class="head row"><h2>'+icon('diagram')+'Deformed bar</h2><button id="replay">'+icon('reset')+'Replay</button></div><div id="shape" class="barShape"></div>'+
-   '<div class="pad row wrap"><label>Scale <input id="scale" type="range" min="1" max="150" value="100"> <output id="factor"></output></label><div class="legend small">Displacement (mm)<div class="scale"></div><div class="row"><span>'+qText(Math.min(...q))+'</span><span>'+qText(Math.max(...q))+'</span></div></div></div></section>';
- barPlots(r,qTip,stressEq);barAnimation(r)
+   '<div class="pad row wrap"><label>Scale <input id="scale" type="range" min="1" max="150" value="100"> <output id="factor"></output></label><div class="legend small">Displacement u ('+du+')<div class="scale"></div><div class="row"><span>'+uText(r.minU,'text')+'</span><span>'+uText(r.maxU,'text')+'</span></div></div></div></section>';
+ if(redisplay&&oldScale)$('scale').value=oldScale;
+ barPlots(r,uTip,stressEq);barAnimation(r,redisplay)
 }
 function show(r,instant){
  if(t==='bar')return showBar(r,instant);
@@ -756,30 +994,31 @@ function step(title,i,body='',instant=true){return '<div class="step'+(instant?'
 function barPlots({q,X,els},qTip,stressEq){
  const g=$('graph');
  if(!window.Plotly){g.style.height='auto';g.textContent='Reconnect to the internet and reload to display the charts.';return}
- const blue='#175fe9',force=els.flatMap(e=>[e.force/1000,e.force/1000]);
- const displacement={x:X,y:q,mode:'lines+markers',line:{color:blue,width:3},fill:'tozeroy',fillcolor:'#175fe912',hovertemplate:'%{x} mm · %{y:.6f} mm<extra></extra>'};
- const stress={type:'bar',x:els.map(e=>e.i+1),y:els.map(e=>e.stress),xaxis:'x2',yaxis:'y2',marker:{color:els.map(e=>e.stress<0?loadRed:blue)},width:.54,text:els.map(e=>e.stress.toFixed(2)),textposition:'outside',hovertemplate:'Element %{x} · %{y:.2f} MPa<extra></extra>'};
+ const {force:fu,displacement:du,stress:su}=axialUnits;
+ const blue='#175fe9',force=els.flatMap(e=>[outputF(e.force),outputF(e.force)]);
+ const displacement={x:X,y:q.map(outputU),mode:'lines+markers',line:{color:blue,width:3},fill:'tozeroy',fillcolor:'#175fe912',text:q.map((_,i)=>'u'+(i+1)),hovertemplate:'%{x} mm · %{text} = %{y:.7g} '+du+'<extra></extra>'};
+ const stress={type:'bar',x:els.map(e=>e.i+1),y:els.map(e=>outputS(e.stress)),xaxis:'x2',yaxis:'y2',marker:{color:els.map(e=>e.stress<0?loadRed:blue)},width:.54,text:els.map(e=>outputS(e.stress).toFixed(su==='MPa'?2:5)),textposition:'outside',hovertemplate:'Element %{x} · %{text} '+su+'<extra></extra>'};
  const low=Math.min(0,...stress.y),high=Math.max(0,...stress.y),pad=(high-low||1)*.28;
- const axial={x:els.flatMap(e=>[X[e.i],X[e.j]]),y:force,xaxis:'x3',yaxis:'y3',mode:'lines',line:{color:blue,width:3,simplify:false},hovertemplate:'%{x} mm · %{y:.3f} kN<extra></extra>'};
+ const axial={x:els.flatMap(e=>[X[e.i],X[e.j]]),y:force,xaxis:'x3',yaxis:'y3',mode:'lines',line:{color:blue,width:3,simplify:false},hovertemplate:'%{x} mm · %{y:.3f} '+fu+'<extra></extra>'};
  const axis={gridcolor:'#e5edf6',zerolinecolor:grey,automargin:true};
  const layout={margin:{t:42,b:48,l:74,r:30},font:{family:'Segoe UI,Arial',color:ink,size:14},showlegend:false,hovermode:'closest',
-  xaxis:{...axis,anchor:'y',range:[0,X.at(-1)],title:'Position (mm)'},yaxis:{...axis,domain:[.76,1],rangemode:'tozero',title:'Displacement (mm)'},
-  xaxis2:{...axis,anchor:'y2',dtick:1,range:[.5,els.length+.5],title:'Element'},yaxis2:{...axis,domain:[.38,.61],range:[low-(low<0?pad:0),high+pad],title:'Stress (MPa)'},
-  xaxis3:{...axis,anchor:'y3',matches:'x',title:'Position (mm)'},yaxis3:{...axis,domain:[0,.23],title:'Force (kN)',rangemode:'tozero'},
+  xaxis:{...axis,anchor:'y',range:[0,X.at(-1)],title:'Position (mm)'},yaxis:{...axis,domain:[.76,1],rangemode:'tozero',title:'Displacement u ('+du+')'},
+  xaxis2:{...axis,anchor:'y2',dtick:1,range:[.5,els.length+.5],title:'Element'},yaxis2:{...axis,domain:[.38,.61],range:[low-(low<0?pad:0),high+pad],title:'Stress ('+su+')'},
+  xaxis3:{...axis,anchor:'y3',matches:'x',title:'Position (mm)'},yaxis3:{...axis,domain:[0,.23],title:'Force ('+fu+')',rangemode:'tozero'},
   annotations:[{text:'<span style="color:#175fe9">Tension</span>  ·  <span style="color:#c93131">Compression</span>',x:1,y:.62,xref:'paper',yref:'paper',yanchor:'bottom',xanchor:'right',showarrow:false}]};
  Plotly.newPlot(g,[displacement,stress,axial],layout,{displayModeBar:false,responsive:true}).then(()=>{
    g.on('plotly_hover',ev=>{
      let p=ev.points[0],e=ev.event,j=p.pointNumber;
-     if(e)popup(e.clientX,e.clientY+18,math(p.curveNumber===0?qTip(j):p.curveNumber===1?stressEq(els[j]):'N=A\\sigma='+tex(els[Math.floor(j/2)].A)+'('+tex(p.y*1000/els[Math.floor(j/2)].A)+')='+tex(p.y*1000)+'\\ \\mathrm N'))
+     if(e)popup(e.clientX,e.clientY+18,math(p.curveNumber===0?qTip(j):p.curveNumber===1?stressEq(j):'N=A\\sigma='+outputF(els[Math.floor(j/2)].force).toFixed(3)+'\\ \\mathrm{'+fu+'}'))
    });g.on('plotly_unhover',closePop)
  })
 }
-function barAnimation({X,q,els,closed,targets,fixed}){
- const slider=$('scale'),maxArea=Math.max(...els.map(e=>e.A)),lo=Math.min(...q),hi=Math.max(...q);
+function barAnimation({X,q,els,closed,targets,fixed,gap:stop,minU:lo,maxU:hi},redisplay){
+ const slider=$('scale'),maxArea=Math.max(...els.map(e=>e.A));
  const base=X.map(x=>72+608*x/X.at(-1));
  // Draw prescribed faces at their nominal positions. Use the computed q for colour.
  const u=q.map((v,i)=>fixed.includes(i)?targets[i]:v);
- const gap=d.right==='Gap'?d.gap:0;
+ const gap=stop?.value??0;
  const last=u.length-1,limit=Math.max(...u.map(Math.abs),gap);
  let maxScale=limit?84/limit:0;
  for(const e of els)if(u[e.i]>u[e.j])maxScale=Math.min(maxScale,.48*(base[e.j]-base[e.i])/(u[e.i]-u[e.j]));
@@ -799,9 +1038,9 @@ function barAnimation({X,q,els,closed,targets,fixed}){
    }
    const wall=base[last]+gap*amp;
    body+=original+steelWall(base[0],102,1,'motionSteel',112);
-   if(d.right!=='None')body+=steelWall(wall,102,-1,'motionSteel',112);
+   if(stop||fixed.includes(last))body+=steelWall(wall,102,-1,'motionSteel',112);
    pos.forEach((x,i)=>body+=circle(x,102,4,'white',graphite));
-   const status=d.right==='Gap'?(closed?(f===1?'Gap closed':'Closing gap'):'Gap open'):d.right==='Fixed'?'Both ends fixed':'Free right end';
+   const status=stop?(closed?(f===1?'Gap closed':'Closing gap'):'Gap open'):fixed.includes(last)?'Both ends fixed':'Free right end';
    $('shape').innerHTML='<svg viewBox="0 0 860 200" aria-label="Deformed axial bar"><defs>'+defs+'</defs>'+body+txt(430,28,status,18)+line(322,178,364,178,ink,2,'stroke-dasharray="6 5"')+txt(453,178,'Undeformed bar',16)+'</svg>';
    $('factor').textContent=num(amp*X.at(-1)/608)+'×'
  }
@@ -809,7 +1048,7 @@ function barAnimation({X,q,els,closed,targets,fixed}){
  function run(now){start??=now;const f=Math.min(1,(now-start)/1000);paint(1-(1-f)**3);if(f<1)anim=requestAnimationFrame(run)}
  slider.oninput=()=>{cancelAnimationFrame(anim);paint(1)};
  $('replay').onclick=()=>{cancelAnimationFrame(anim);start=null;if(matchMedia('(prefers-reduced-motion: reduce)').matches)paint(1);else anim=requestAnimationFrame(run)};
- $('replay').click()
+ if(redisplay)paint(1);else $('replay').click()
 }
 function graph(plots,b,formula){
  let g=$('graph');if(!window.Plotly){g.style.height='auto';g.textContent='Plotly could not load. Reconnect to the internet and reload for graphs.';return}
@@ -857,9 +1096,12 @@ function hover(el,focus=false){
  if(k&&$('edit')?.dataset.path===k){if(focus)$('edit').focus();return}
  if(k&&t==='bar'&&barPopup(k,r,focus))return;
  if(k){
- popup(r.left,r.bottom,'<strong>'+labels[k]+'</strong><div><input id="edit" type="number" step="any" data-path="'+k+'" value="'+(get(k)??'')+'"><button class="primary" id="apply">Apply</button></div>');
+ const input=t==='bar'&&el.closest('.unitField');
+ const label=input?labels[k]:t==='bar'&&d.units?.[k]?labels[k].replace(/\([^()]*\)$/,()=> ' ('+convertInputs(d).choices(k)[0]+')'):labels[k];
+ const value=input?el.value:get(k);
+ popup(r.left,r.bottom,'<strong>'+label+'</strong><div><input id="edit" type="number" step="any" data-path="'+k+'" value="'+(value??'')+'"><button class="primary" id="apply">Apply</button></div>');
  let edit=$('edit');if(focus)edit.select();
- function apply(){if(edit.value===''||!Number.isFinite(edit.valueAsNumber)){edit.focus();return}put(k,edit.valueAsNumber);closePop();editor();update()}
+ function apply(){if(edit.value===''||!Number.isFinite(edit.valueAsNumber)){edit.focus();return}put(k,input?convertInputs(d).convert(k,edit.valueAsNumber):edit.valueAsNumber);closePop();editor();update()}
  $('apply').onclick=apply;edit.onkeydown=e=>{if(e.key==='Enter')apply();if(e.key==='Escape')closePop()}
  }else popup(r.left,r.bottom,math(tips[+el.dataset.tip]))
 }
@@ -874,6 +1116,7 @@ document.addEventListener('click',e=>{
 });
 document.addEventListener('focusin',e=>{if(e.target.matches('[data-tip]'))hover(e.target)});
 function resetSolution(){
+ cachedAxial=null;
  $('steps').className='waiting';$('steps').innerHTML=(t==='bar'?barTitles():titles).map((x,i)=>step(x,i)).join('');$('all').disabled=true;cancelAnimationFrame(anim);if(window.Plotly&&$('graph'))Plotly.purge('graph');$('results').innerHTML=''
 }
 function fail(msg){$('error').textContent=msg;resetSolution()}
@@ -883,7 +1126,7 @@ function update(instant=true){
  if(!started){resetSolution();return}
  timer=setTimeout(()=>{
  try{
- const r=solve(d);
+ const r=t==='bar'?runAxial(d,$('editor')):solve(d);
  if(id===version){resetSolution();show(r,instant)}
  }catch(e){if(id===version)fail(e.message)}
  },instant?125:0)
@@ -891,7 +1134,8 @@ function update(instant=true){
 $('editor').oninput=e=>{
  const k=e.target.dataset.key;
  if(!k)return;
- put(k,Number.isFinite(e.target.valueAsNumber)?e.target.valueAsNumber:null);
+ const value=Number.isFinite(e.target.valueAsNumber)?e.target.valueAsNumber:null;
+ put(k,t==='bar'?convertInputs(d).convert(k,value):value);
  if(t==='bar'&&k==='count'){
   const input=e.target;
   editor();
@@ -904,7 +1148,17 @@ $('editor').oninput=e=>{
  }
  update()
 };
-$('editor').onchange=e=>{let k=e.target.dataset.choice;if(!k)return;put(k,e.target.value);if(k.endsWith('.kind')){let r=get(k.slice(0,-5));if(r.kind==='UDL')r.end=d.L;else delete r.end}editor();update()};
+$('editor').onchange=e=>{
+ const key=e.target.dataset.unit;
+ if(t==='bar'&&key){
+   d.units??={};
+   d.units[key]=e.target.value;
+   closePop();editor();
+   if($('inputConversions'))$('inputConversions').innerHTML=conversionLines();
+   return
+ }
+ let k=e.target.dataset.choice;if(!k)return;put(k,e.target.value);if(k.endsWith('.kind')){let r=get(k.slice(0,-5));if(r.kind==='UDL')r.end=d.L;else delete r.end}editor();update()
+};
 $('editor').onclick=e=>{
  let btn=e.target.closest('button');if(!btn)return;
  let {del,add}=btn.dataset;
@@ -932,46 +1186,7 @@ function extract(){
 $('extract').onclick=extract;
 $('start').onclick=()=>{if(dirty&&!extract())return;started=true;update(false)};
 $('all').onclick=()=>{document.querySelectorAll('.fade').forEach(el=>el.classList.remove('fade'));$('all').disabled=true};
-function axialSelfTest(){
- let passed=true;
- function test(label,actual,expected,limit=Math.abs(expected)*0.001){
-   const ok=Number.isFinite(actual)&&Math.abs(actual-expected)<=limit;
-   console.log('[FEMora axial] '+(ok?'PASS ':'FAIL ')+label,{actual,expected,limit});
-   passed=passed&&ok;
- }
- try{
-   const r=solve(samples.bar);
-   const {K,F,C,q,R,els,system}=r;
-   const stiffness=1e5*3.3333;
-   els.forEach((e,i)=>test('k'+(i+1)+' (N/mm)',e.k0,stiffness));
-   const global=[[3.3333,-3.3333,0],[-3.3333,6.6667,-3.3333],[0,-3.3333,3.3333]];
-   const modified=[[66670,-3.3333,0],[-3.3333,6.6667,-3.3333],[0,-3.3333,66670]];
-   for(let i=0;i<3;i++){
-     for(let j=0;j<3;j++){
-       test('K'+(i+1)+(j+1),K[i][j],global[i][j]*1e5);
-       test('Kmod'+(i+1)+(j+1),system.lhs[i][j],modified[i][j]*1e5);
-     }
-     test('F'+(i+1)+' (N)',F[i],[0,60000,0][i]);
-     test('Fmod'+(i+1)+' (N)',system.rhs[i],[0,60000,8e8][i]);
-   }
-   test('Free end (mm)',r.trial.q[2],0.18);
-   test('Gap closed',Number(r.closed),1);
-   test('a3 (mm)',r.targets[2],0.12);
-   test('C (N/mm)',C,6.6667e9);
-   [7.50e-6,0.150005,0.120002].forEach((v,i)=>test('q'+(i+1)+' (mm)',q[i],v));
-   test('Stress 1 (MPa)',els[0].stress,200);
-   test('Stress 2 (MPa)',els[1].stress,-40);
-   test('R1 (kN)',R[0]/1000,-49.999);
-   test('R3 (kN)',R[2]/1000,-10.001);
-   test('Equilibrium residual (N)',r.residual,0,0.001*60000);
-   test('Equilibrium check',Number(r.balanced),1);
- }catch(error){
-   console.error('[FEMora axial] FAIL sample solve',error);
-   return false
- }
- return passed
-}
-axialSelfTest();
+const axialVerified=testAxial();
 load('bar')
 </script>
 </body></html>
