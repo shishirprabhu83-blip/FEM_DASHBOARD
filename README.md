@@ -8,6 +8,12 @@ FEMora is a Finite Element Method course project from the Department of Mechanic
 
 Choose a tab, load a sample or paste a question and select **Extract Values**. Check the extracted units, supports and loads before selecting **Start Solver**. Edit the highlighted values to recalculate the solution, reactions and deformed shape.
 
+### Axial bars with a rigid stop
+
+The left end is fixed. Choose a free end (**None**), a second fixed support or a rigid wall with a nonnegative gap. Positive loads act to the right. Set the length, area and modulus for each element, or edit a shared value in the diagram. Editing the total length rescales all segments proportionally.
+
+For a gap, FEMora first solves with the right end free. If that end reaches the wall, the solver prescribes its displacement at the gap. **Penalty** uses 10,000 times the largest assembled diagonal stiffness. **Elimination** imposes the prescribed displacements directly. The animation shows the nominal wall position while the solution reports the small displacement offsets from the penalty method.
+
 ## Run locally
 
 Open `index.html` in a browser. Keep `solver.html` beside it. Google Fonts, KaTeX and Plotly load from CDNs, so full rendering needs internet access. The campus photo and logo are embedded.
@@ -25,10 +31,11 @@ git commit -m "Update FEMora"
 git push origin main
 ```
 
-The script checks the navigation and JavaScript syntax, runs the three sample calculations and copies the pages into `docs/`. It requires no npm packages. Use relative links so that the site works under the repository path.
+The script checks navigation, syntax, sample calculations and axial boundary cases before copying the pages into `docs/`. It requires no npm packages. Use relative links so that the site works under the repository path.
 
 | Sample | Reference results |
 | --- | --- |
+| Midpoint load with a 0.12 mm gap | Gap closes, q₂ ≈ 0.1500 mm, stresses ≈ 200 and −40 MPa, reactions ≈ −50 and −10 kN |
 | Stepped bar | End displacement 0.375 mm, stresses 50 and 100 MPa |
 | Simply supported beam | Peak moment 24 kN·m, midspan deflection 50 mm down |
 | Two-member truss | Member 1–3 in compression at 40 kN, member 2–3 in tension at 50 kN |
